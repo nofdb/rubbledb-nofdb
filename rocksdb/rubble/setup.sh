@@ -5,10 +5,12 @@ set -x
 start_from_step="${RUBBLE_START_FROM_STEP:-2}"
 skip_install_driver="${RUBBLE_SKIP_INSTALL_DRIVER:-0}"
 skip_misc="${RUBBLE_SKIP_MISC:-0}"
+skip_source_sync="${RUBBLE_SKIP_SOURCE_SYNC:-0}"
 
 echo "Start from step: ${start_from_step}"
 echo "Skip install driver: ${skip_install_driver}"
 echo "Skip misc: ${skip_misc}"
+echo "Skip source sync: ${skip_source_sync}"
 
 if [ $# -lt 6 ]; then
     echo "Usage: bash setup.sh username is_mlnx(0/1) shard_num IP-1 IP-2 IP-3 ..."
@@ -71,7 +73,11 @@ ycsb_node=$1
 shift 1
 if [ "${start_from_step}" -le 2 ]; then
     ssh $ssh_arg root@$ycsb_node "sudo apt update ${log}; yes | sudo apt install maven python3-pip ${log}; sudo pip3 install matplotlib ${log}"
-    sync_dir_to_remote "${RUBBLE_REPO_ROOT}/YCSB" "$ycsb_node" "/root/YCSB"
+    if [ "${skip_source_sync}" -eq 0 ]; then
+        sync_dir_to_remote "${RUBBLE_REPO_ROOT}/YCSB" "$ycsb_node" "/root/YCSB"
+    else
+        ssh $ssh_arg root@$ycsb_node "test -d ${RUBBLE_REMOTE_SOURCE_ROOT}/YCSB; rm -rf /root/YCSB; cp -a ${RUBBLE_REMOTE_SOURCE_ROOT}/YCSB /root/YCSB"
+    fi
     ssh $ssh_arg root@$ycsb_node "cd /root/YCSB; nohup bash build.sh ${log} &"
 fi
 
@@ -117,7 +123,11 @@ if [ "${start_from_step}" -le 3 ]; then
         ip=${rubble_node_hosts[$i]}
         local_ip=$(rubble_node_internal_ip "$i")
         env_cmd=$(remote_rubble_env "$local_ip")
-        sync_dir_to_remote "${RUBBLE_REPO_ROOT}/rocksdb" "$ip" "${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb"
+        if [ "${skip_source_sync}" -eq 0 ]; then
+            sync_dir_to_remote "${RUBBLE_REPO_ROOT}/rocksdb" "$ip" "${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb"
+        else
+            ssh $ssh_arg root@$ip "test -d ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble"
+        fi
         ssh $ssh_arg root@$ip "cp ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble/helper.sh /root/helper.sh; cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} RUBBLE_ROCKSDB_SOURCE=${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb bash setup-rubble.sh ${shard_num} ${rf} ${log}; setup_rc=\$?; umount /mnt/data >/dev/null 2>&1 || true; exit \$setup_rc" &
         setup_pids+=( "$!" )
     done
