@@ -111,7 +111,7 @@ partition_disk() {
     for pid in $(seq 1 "$rf")
     do
         local dev=$( device_partition "$nvme_dev" "$pid" )
-        yes | mkfs.ext4 "$dev"
+        mkfs.ext4 -F "$dev"
     done
 
     mkdir -p "$DATA_PATH" "$SST_PATH"

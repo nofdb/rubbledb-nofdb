@@ -60,7 +60,7 @@ for (( remote_nid=1; remote_nid<=$rf; remote_nid++ )); do
                     local_mount_point="/mnt/sst/node-${remote_nid}"
                     local_dev=$( device_partition "$RUBBLE_DATA_DEVICE" "$pid" )
                     umount $local_mount_point
-                    yes | mkfs.ext4 $local_dev
+                    mkfs.ext4 -F "$local_dev"
                     mount $local_dev $local_mount_point
 
                     # 3. recreate the SST pool

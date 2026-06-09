@@ -12,8 +12,8 @@ assert_approved_data_device "$RUBBLE_DATA_DEVICE"
 
 sfdisk "$RUBBLE_DATA_DEVICE" < "$partition_dump"
 
-yes | mkfs.ext4 "$( device_partition "$RUBBLE_DATA_DEVICE" 1 )"
-yes | mkfs.ext4 "$( device_partition "$RUBBLE_DATA_DEVICE" 2 )"
+mkfs.ext4 -F "$( device_partition "$RUBBLE_DATA_DEVICE" 1 )"
+mkfs.ext4 -F "$( device_partition "$RUBBLE_DATA_DEVICE" 2 )"
 
 mkdir -p /mnt/data /mnt/sst
 
