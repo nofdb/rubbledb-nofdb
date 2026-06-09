@@ -28,6 +28,16 @@ install_dependencies() {
     pip3 install matplotlib
 }
 
+unmount_data_device_tree() {
+    local dev=$1
+    local mountpoint
+    while read -r mountpoint; do
+        if [[ -n "$mountpoint" ]]; then
+            umount "$mountpoint"
+        fi
+    done < <(lsblk -nr -o MOUNTPOINT "$dev" | awk 'NF')
+}
+
 # After this function, the disk will look like:
 # approved data SSD
 # ├─partition 1
@@ -59,7 +69,8 @@ partition_disk() {
         echo "Refusing to partition ${nvme_dev}: need ${required_size_gib} GiB, found ${device_size_gib} GiB" >&2
         exit 1
     fi
-    
+
+    unmount_data_device_tree "$nvme_dev"
     wipefs -a "$nvme_dev"
 
     local unit_str="G
