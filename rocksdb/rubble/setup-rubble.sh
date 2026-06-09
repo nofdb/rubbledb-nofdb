@@ -204,8 +204,8 @@ setup_grpc() {
     cmake -DCMAKE_PREFIX_PATH=$MY_INSTALL_DIR ../..
     make -j
 
-    echo "export PATH=/root:$PATH" >> /root/.bashrc
-    source /root/.bashrc
+    export PATH="/root:$PATH"
+    grep -qxF 'export PATH=/root:$PATH' /root/.bashrc || echo 'export PATH=/root:$PATH' >> /root/.bashrc
 
     echo "hello world example build success"
 }
