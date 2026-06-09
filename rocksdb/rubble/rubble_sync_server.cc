@@ -1,15 +1,18 @@
 #include "rubble_sync_server.h"
 #include <atomic>
+#include <algorithm>
 #include <thread>
 #include <chrono>
 #include <inttypes.h>
 #include "db/memtable.h"
 #include "db/ship_job.h"
 #include <ctime>
+#include <cstdlib>
 #include <unistd.h>
 #include <error.h>
 #include <string.h>
 #include <shared_mutex>
+#include <limits>
 #include "util/coding.h"
 
 static volatile std::atomic<uint64_t> flushed_mem{0};
@@ -25,6 +28,25 @@ static std::map<uint64_t, uint64_t> primary_op_cnt_map;
 
 #define G_MEM_ARR_LEN 1024
 #define BATCH_SIZE 1000
+
+namespace {
+
+int SstSlotSizeClass(uint64_t file_size, uint64_t target_file_size_base,
+                     uint64_t sst_pad_len) {
+  assert(target_file_size_base > 0);
+  if (file_size <= sst_pad_len) {
+    return 1;
+  }
+
+  uint64_t payload_size = file_size - sst_pad_len;
+  uint64_t times =
+      (payload_size + target_file_size_base - 1) / target_file_size_base;
+  times = std::max<uint64_t>(times, 1);
+  assert(times <= static_cast<uint64_t>(std::numeric_limits<int>::max()));
+  return static_cast<int>(times);
+}
+
+}  // namespace
 
 void PrintStatus(RubbleKvServiceImpl *srv) {
   return;
@@ -163,7 +185,11 @@ Status RubbleKvServiceImpl::DoOp(ServerContext* context,
     while (stream->Read(&tmp_op)) {
       if (remove_tail_) {
         // We are the new tail now, so build the reply client
-        std::string replicator_addr = "10.10.1.1:50040";
+        const char* replicator_addr_env = std::getenv("RUBBLE_REPLICATOR_ADDR");
+        std::string replicator_addr =
+            (replicator_addr_env != nullptr && replicator_addr_env[0] != '\0')
+                ? replicator_addr_env
+                : "10.10.1.1:50040";
         recovery_channel = grpc::CreateChannel(replicator_addr, grpc::InsecureChannelCredentials());
         reply_client = new ReplyClient(recovery_channel);
         is_tail_ = true;
@@ -1364,8 +1390,10 @@ rocksdb::IOStatus RubbleKvServiceImpl::UpdateSstViewAndShipSstFiles(const rocksd
         std::string sst_fname = db_path_.path + "/" + sst;
 
         uint64_t file_size = new_file.second.fd.GetFileSize();
-        // printf("filesize: %" PRIu64 " | target file base: %" PRIu64 "\n", file_size, cf_options_->target_file_size_base);
-        db_options_->sst_bit_map->TakeSlot(sst_num, slot, file_size/16777216);
+        int slot_size_class = SstSlotSizeClass(
+            file_size, cf_options_->target_file_size_base,
+            db_options_->sst_pad_len);
+        db_options_->sst_bit_map->TakeSlot(sst_num, slot, slot_size_class);
         // std::cout << "sst bitmap take slot: " << slot << " sst_num: " << sst_num << " edit num: " << edit.GetEditNumber() << std::endl;
 
         // update secondary's view of sst files

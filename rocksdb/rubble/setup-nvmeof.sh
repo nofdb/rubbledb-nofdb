@@ -16,9 +16,8 @@ mount_remote_disk() {
 setup_as_target() {
     local offload=$1
     local rf=$2
-    local ips=($`hostname -I`)
-    local private_ip=${ips[1]}
-    local idx=$(( ${private_ip: -1} - 1 ))
+    local private_ip=$( get_private_ip )
+    local idx=$( ip_to_nid "$private_ip" )
     local subsys='subsystem'$idx
 
     lsblk
@@ -33,7 +32,13 @@ setup_as_target() {
     modprobe nvmet
     modprobe nvmet-rdma
 
-    mkdir /sys/kernel/config/nvmet/subsystems/${subsys}
+    rm -f /sys/kernel/config/nvmet/ports/1/subsystems/${subsys} 2>/dev/null || true
+    echo 0 > /sys/kernel/config/nvmet/subsystems/${subsys}/namespaces/1/enable 2>/dev/null || true
+    rmdir /sys/kernel/config/nvmet/subsystems/${subsys}/namespaces/1 2>/dev/null || true
+    rmdir /sys/kernel/config/nvmet/subsystems/${subsys} 2>/dev/null || true
+    rmdir /sys/kernel/config/nvmet/ports/1 2>/dev/null || true
+
+    mkdir -p /sys/kernel/config/nvmet/subsystems/${subsys}
 
     echo 1 > /sys/kernel/config/nvmet/subsystems/${subsys}/attr_allow_any_host
     
@@ -41,13 +46,14 @@ setup_as_target() {
         echo 1 > /sys/kernel/config/nvmet/subsystems/${subsys}/attr_offload
     fi
 
-    mkdir /sys/kernel/config/nvmet/subsystems/${subsys}/namespaces/1
+    mkdir -p /sys/kernel/config/nvmet/subsystems/${subsys}/namespaces/1
 
-    echo -n /dev/nvme0n1 > /sys/kernel/config/nvmet/subsystems/${subsys}/namespaces/1/device_path
+    assert_approved_data_device "$RUBBLE_DATA_DEVICE"
+    echo -n "$RUBBLE_DATA_DEVICE" > /sys/kernel/config/nvmet/subsystems/${subsys}/namespaces/1/device_path
     sleep 5
     echo 1 > /sys/kernel/config/nvmet/subsystems/${subsys}/namespaces/1/enable
 
-    mkdir /sys/kernel/config/nvmet/ports/1
+    mkdir -p /sys/kernel/config/nvmet/ports/1
 
     echo 4420 > /sys/kernel/config/nvmet/ports/1/addr_trsvcid
     echo $private_ip > /sys/kernel/config/nvmet/ports/1/addr_traddr
@@ -64,9 +70,10 @@ setup_as_host() {
     local nvme_id=$2
     local nid=$( ip_to_nid $target_ip )
     local subsys='subsystem'$nid
-    local before=`nvme list`
 
     modprobe nvme-rdma
+    nvme disconnect -n $subsys >/dev/null 2>&1 || true
+    local before=`nvme list`
 
     nvme discover -t rdma -a $target_ip -s 4420
     nvme connect -t rdma -n $subsys -a $target_ip -s 4420
@@ -87,7 +94,12 @@ then
     exit
 fi
 
-source /root/helper.sh
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "${SCRIPT_DIR}/helper.sh" ]; then
+    source "${SCRIPT_DIR}/helper.sh"
+else
+    source /root/helper.sh
+fi
 
 if [ $1 == "target" ]
 then

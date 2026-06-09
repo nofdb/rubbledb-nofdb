@@ -1,10 +1,24 @@
 #!/bin/bash
 
+set -euo pipefail
 set -x
 
-nvme_dev='/dev/nvme0n1'
-DATA_PATH="/mnt/data"
-SST_PATH="/mnt/sst"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "${SCRIPT_DIR}/helper.sh" ]; then
+    source "${SCRIPT_DIR}/helper.sh"
+else
+    source /root/helper.sh
+fi
+
+nvme_dev="${RUBBLE_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-/dev/nvme1n1}}"
+DATA_PATH="${RUBBLE_DATA_PATH:-/mnt/data}"
+SST_PATH="${RUBBLE_SST_PATH:-/mnt/sst}"
+RUBBLE_SST_PARTITION_BUDGET_GIB="${RUBBLE_SST_PARTITION_BUDGET_GIB:-400}"
+RUBBLE_PARTITION_WAIT_TIMEOUT_SECONDS="${RUBBLE_PARTITION_WAIT_TIMEOUT_SECONDS:-30}"
+RUBBLE_TARGET_FILE_SIZE_BASE="${RUBBLE_TARGET_FILE_SIZE_BASE:-67108864}"
+RUBBLE_MAX_NUM_MEMS_IN_FLUSH="${RUBBLE_MAX_NUM_MEMS_IN_FLUSH:-1}"
+RUBBLE_SST_POOL_SIZE="${RUBBLE_SST_POOL_SIZE:-5000}"
+RUBBLE_SST_SLOT_PADDING_BYTES="${RUBBLE_SST_SLOT_PADDING_BYTES:-5242880}"
 
 install_dependencies() {
     apt update
@@ -15,11 +29,11 @@ install_dependencies() {
 }
 
 # After this function, the disk will look like:
-# nvme0n1
-# ├─nvme0n1p1
-# ├─nvme0n1p2
-# └─nvme0n1p3
-# /dev/nvme0n1p1 will be mounted to /mnt/data, and /dev/nvme0n1p{2..N} will 
+# approved data SSD
+# ├─partition 1
+# ├─partition 2
+# └─partition N
+# partition 1 will be mounted to /mnt/data, and partitions {2..N} will
 # be mounted to /mnt/sst/node-x, which holds SST files from node-x in Rubble
 partition_disk() {
     lsblk
@@ -27,13 +41,26 @@ partition_disk() {
     local shard_num=$1
     local rf=$2
 
-    local pool_size=400
+    assert_approved_data_device "$nvme_dev"
+    if [ "$rf" -le 0 ] || [ $(( shard_num % rf )) -ne 0 ]; then
+        echo "Refusing RubbleDB topology shard_num=${shard_num}, rf=${rf}; shard_num must be divisible by rf" >&2
+        exit 1
+    fi
+
+    local pool_size=$RUBBLE_SST_PARTITION_BUDGET_GIB
     local data_part_size=$(( 50 + shard_num * 16 ))
     local remote_node_num=$(( rf - 1 ))
     local shard_per_node=$(( shard_num / rf ))
     local sst_part_size=$(( shard_per_node * pool_size ))
+    local required_size_gib=$(( data_part_size + remote_node_num * sst_part_size ))
+    local device_size_gib=$( lsblk -b -dn -o SIZE "$nvme_dev" | awk '{print int($1 / 1024 / 1024 / 1024)}' )
+
+    if [ "$device_size_gib" -lt "$required_size_gib" ]; then
+        echo "Refusing to partition ${nvme_dev}: need ${required_size_gib} GiB, found ${device_size_gib} GiB" >&2
+        exit 1
+    fi
     
-    wipefs $nvme_dev
+    wipefs -a "$nvme_dev"
 
     local unit_str="G
     "
@@ -55,29 +82,39 @@ partition_disk() {
     done
     cmd_str="${cmd_str}${sync_str}"
 
-    echo "$cmd_str" | fdisk $nvme_dev
+    echo "$cmd_str" | fdisk "$nvme_dev"
+    partprobe "$nvme_dev" || true
     
-    while [[ -z $(lsblk | grep nvme0n1p2) ]]; do
+    local second_part_name=$( basename "$( device_partition "$nvme_dev" 2 )" )
+    local deadline=$(( SECONDS + RUBBLE_PARTITION_WAIT_TIMEOUT_SECONDS ))
+    while [[ -z $(lsblk -nr -o NAME | grep -x "$second_part_name") ]]; do
+        if [[ "$SECONDS" -ge "$deadline" ]]; then
+            echo "Timed out waiting for ${second_part_name} after partitioning ${nvme_dev}" >&2
+            lsblk >&2 || true
+            exit 1
+        fi
+        partprobe "$nvme_dev" || true
         sleep 1
     done
 
-    for dev in `ls ${nvme_dev}p*`
+    for pid in $(seq 1 "$rf")
     do
-        yes | mkfs.ext4 $dev
+        local dev=$( device_partition "$nvme_dev" "$pid" )
+        yes | mkfs.ext4 "$dev"
     done
 
-    mkdir $DATA_PATH $SST_PATH
+    mkdir -p "$DATA_PATH" "$SST_PATH"
     mount_local_disk $rf ""
 
     lsblk
 }
 
 # After this function, the disk will look like:
-# nvme0n1
-# ├─nvme0n1p1
-# ├─nvme0n1p2
-# └─nvme0n1p3
-# /dev/nvme0n1p1 will be mounted to /mnt/data, and /dev/nvme0n1p{2..N} will 
+# approved data SSD
+# ├─partition 1
+# ├─partition 2
+# └─partition N
+# partition 1 will be mounted to /mnt/data, and partitions {2..N} will
 # be mounted to /mnt/sst/node-x, which holds SST files from node-x in Rubble
 # 1个shard的话，那么节点1分区成node2、node3，每个分区下有1个shard，
 # 每个shard的池大小为N。所以只要2N < 1.5T即可。其中 N 必须要 >= 64MiB * 5000
@@ -167,12 +204,21 @@ setup_rocksdb() {
 
     local shard_num=$1
     local rf=$2
+    local rocksdb_source="${RUBBLE_ROCKSDB_SOURCE:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+    local rocksdb_dest="${DATA_PATH}/rocksdb"
     
-    cd ${DATA_PATH}
+    if [ ! -d "${rocksdb_source}/db" ] || [ ! -d "${rocksdb_source}/rubble" ]; then
+        echo "RUBBLE_ROCKSDB_SOURCE must point to the local NoFDB RubbleDB RocksDB tree" >&2
+        exit 1
+    fi
 
-    git clone --branch rubble https://github.com/CS0522/rocksdb-rubbledb.git rocksdb
+    mkdir -p "${DATA_PATH}"
+    if [ "$(cd "${rocksdb_source}" && pwd)" != "$(mkdir -p "${rocksdb_dest}" && cd "${rocksdb_dest}" && pwd)" ]; then
+        rm -rf "${rocksdb_dest}"
+        cp -a "${rocksdb_source}" "${rocksdb_dest}"
+    fi
 
-    cd rocksdb
+    cd "${rocksdb_dest}"
 
     bash build.sh
 
@@ -190,21 +236,27 @@ setup_rocksdb() {
         then
             local primary_node=$( sid_to_nid $sid $rf )
             local shard_dir=${SST_PATH}/node-${primary_node}/shard-${sid}
-            # MODIFIED: sst_size: 16 MiB --> 64 MiB
-            bash create-sst-pool.sh 67108864 1 5000 ${shard_dir} ${nid} ${sid} > /dev/null 2>&1
+            bash create-sst-pool.sh \
+                ${RUBBLE_TARGET_FILE_SIZE_BASE} \
+                ${RUBBLE_MAX_NUM_MEMS_IN_FLUSH} \
+                ${RUBBLE_SST_POOL_SIZE} \
+                ${shard_dir} \
+                ${nid} \
+                ${sid} \
+                ${RUBBLE_SST_SLOT_PADDING_BYTES} > /dev/null 2>&1
         fi
     done
     wait
 
-    for dev in `ls ${nvme_dev}p*`
+    for pid in $(seq 1 "$rf")
     do
-        umount $dev
+        local dev=$( device_partition "$nvme_dev" "$pid" )
+        umount "$dev" || true
     done
 
     lsblk
 }
 
-source /root/helper.sh
 install_dependencies
 partition_disk $1 $2
 setup_grpc

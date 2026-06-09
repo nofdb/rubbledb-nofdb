@@ -19,6 +19,27 @@ shard_num=$7
 rf=$8
 username=$9
 cpu_num=$(( 1 * client_num ))
+RUBBLE_TARGET_FILE_SIZE_BASE="${RUBBLE_TARGET_FILE_SIZE_BASE:-67108864}"
+RUBBLE_MAX_NUM_MEMS_IN_FLUSH="${RUBBLE_MAX_NUM_MEMS_IN_FLUSH:-1}"
+RUBBLE_SST_POOL_SIZE="${RUBBLE_SST_POOL_SIZE:-5000}"
+RUBBLE_SST_SLOT_PADDING_BYTES="${RUBBLE_SST_SLOT_PADDING_BYTES:-5242880}"
+RUBBLE_CLIENT_IP="${RUBBLE_CLIENT_IP:-10.10.1.1}"
+RUBBLE_RF="${RUBBLE_RF:-${rf}}"
+if [ -z "${RUBBLE_NODE_IPS:-}" ]; then
+    RUBBLE_NODE_IPS=""
+    for (( i=0; i<${rf}; i++ )); do
+        if [ -n "$RUBBLE_NODE_IPS" ]; then
+            RUBBLE_NODE_IPS="${RUBBLE_NODE_IPS} "
+        fi
+        RUBBLE_NODE_IPS="${RUBBLE_NODE_IPS}10.10.1.$(( i + 2 ))"
+    done
+fi
+read -r -a RUBBLE_NODE_IP_ARRAY <<< "${RUBBLE_NODE_IPS//,/ }"
+if [ "${#RUBBLE_NODE_IP_ARRAY[@]}" -lt "${rf}" ]; then
+    echo "RUBBLE_NODE_IPS must contain at least ${rf} server IPs; got: ${RUBBLE_NODE_IPS}" >&2
+    exit 2
+fi
+RUBBLE_NODE_IPS="$(IFS=,; echo "${RUBBLE_NODE_IP_ARRAY[*]}")"
 
 echo -e "\033[0;32m ${phase} ${workload} ${mode} \033[0m"
 
@@ -34,6 +55,27 @@ output_dir="/users/${username}/outputs"
 # monitor 相关
 cpu_monitor_pid="${rubble_dir}/cpu_monitor.pid"
 sample_interval=3
+
+rubble_server_ip()
+{
+    local idx=$1
+    echo "${RUBBLE_NODE_IP_ARRAY[$idx]}"
+}
+
+rubble_remote_env()
+{
+    local local_ip=$1
+    printf 'env RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_LOCAL_IP=%q RUBBLE_REPLICATOR_ADDR=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q ' \
+        "$RUBBLE_CLIENT_IP" \
+        "$RUBBLE_NODE_IPS" \
+        "$RUBBLE_RF" \
+        "$local_ip" \
+        "${RUBBLE_CLIENT_IP}:${replicator_port}" \
+        "$RUBBLE_TARGET_FILE_SIZE_BASE" \
+        "$RUBBLE_MAX_NUM_MEMS_IN_FLUSH" \
+        "$RUBBLE_SST_POOL_SIZE" \
+        "$RUBBLE_SST_SLOT_PADDING_BYTES"
+}
 
 ssh_with_retry()
 {
@@ -56,7 +98,7 @@ start_server_cpu_monitor()
 {
     for (( i=0; i<${rf}; i++ ))
     do
-        local ip="10.10.1."$(($i + 2))
+        local ip=$(rubble_server_ip "$i")
         echo "Starting monitor for ${ip}"
         ssh_with_retry ${ip} "rm -rf ${cpu_monitor_pid}; cd ${rubble_dir}; nohup bash server_start_monitor.sh "${sample_interval}" "${output_dir}/monitor-${suffix}.log" >/dev/null 2>&1 & echo \$! > ${cpu_monitor_pid};"
     done
@@ -66,7 +108,7 @@ kill_server_cpu_monitor()
 {
     for (( i=0; i<${rf}; i++ ))
     do
-        local ip="10.10.1."$(($i + 2))
+        local ip=$(rubble_server_ip "$i")
         echo "Killing monitor for ${ip}"
         ssh_with_retry ${ip} "cd ${rubble_dir}; bash server_kill_monitor.sh ${cpu_monitor_pid};"
     done
@@ -85,17 +127,18 @@ launch_node()
     local cgroup_opts="cgexec -g cpuset:rubble-cpu -g memory:rubble-mem"
     # gprof_opts="env HEAPPROFILE=${rubble_dir}/shard-${sid}.hprof LD_PRELOAD=/usr/local/lib/libtcmalloc.so"
     local log="shard-${sid}.out"
+    local env_cmd=$(rubble_remote_env "$ip")
     
     ssh_with_retry ${ip} "cd ${rubble_dir}; \
         ulimit -n 999999; ulimit -c unlimited; \
-        nohup sudo ${cgroup_opts} ${gprof_opts} ./db_node ${port} ${addr} ${sid} ${rid} ${rf} ${primary_ip} > ${log} 2>&1 &"
+        nohup sudo ${env_cmd} ${cgroup_opts} ${gprof_opts} ./db_node ${port} ${addr} ${sid} ${rid} ${rf} ${primary_ip} > ${log} 2>&1 &"
 }
 
 set_cgroups()
 {
     for (( i=0; i<${rf}; i++ ))
     do
-        local ip="10.10.1."$(($i + 2))
+        local ip=$(rubble_server_ip "$i")
         ssh_with_retry ${ip} "cd ${rubble_dir}; sudo bash create_cgroups.sh ${cpu_num} > /dev/null 2>&1;"
     done
 }
@@ -105,7 +148,7 @@ launch_all_nodes()
     # 1. prepare the environment
     for (( i=0; i<${rf}; i++ ))
     do
-        local ip="10.10.1."$(($i + 2))
+        local ip=$(rubble_server_ip "$i")
         ssh_without_retry ${ip} "cd ${rubble_dir}; sudo pkill -f server_start_monitor; sudo pkill -f server_kill_monitor;"
         ssh_with_retry ${ip} "rm -rf ${output_dir}; mkdir -p ${output_dir}; mkdir -p ${output_dir}/figures;"
         ssh_with_retry ${ip} "cd ${rubble_dir}; sudo killall db_node dstat iostat perf > /dev/null 2>&1;"
@@ -118,16 +161,16 @@ launch_all_nodes()
     for (( i=0; i<${shard_num}; i++ ))
     do
         local port=$(($shard_port + $i))
-	local primary_ip="10.10.1."$(($i % $rf + 2))":"$port
+	local primary_ip="$(rubble_server_ip $(( i % rf ))):$port"
 
         for (( j=0; j<${rf}; j++ ))
         do
-            local ip="10.10.1."$((($i + $j) % $rf + 2))
+            local ip="$(rubble_server_ip $(((i + j) % rf)))"
             if [ $j -eq $(($rf - 1)) ]
             then
-                local next_ip="10.10.1.1:"$replicator_port
+                local next_ip="${RUBBLE_CLIENT_IP}:${replicator_port}"
             else
-                local next_ip="10.10.1."$((($i + $j + 1) % $rf + 2))":"$port
+                local next_ip="$(rubble_server_ip $(((i + j + 1) % rf))):$port"
             fi
             launch_node $ip $port ${next_ip} $i $j $primary_ip
         done
@@ -138,7 +181,7 @@ record_stats()
 {
     for (( i=0; i<${rf}; i++ ))
     do
-        local ip="10.10.1."$(($i + 2))
+        local ip=$(rubble_server_ip "$i")
         ssh_with_retry ${ip} "cd ${rubble_dir}; nohup sudo bash dstat.sh ${cpu_num} > /dev/null 2>&1 &"
         ssh_with_retry ${ip} "cd ${rubble_dir}; nohup sudo bash iostat.sh > /dev/null 2>&1 &"
         ssh_with_retry ${ip} "cd ${rubble_dir}; ps aux | grep -E './db_node' > pids.out;"
@@ -151,12 +194,12 @@ record_stats()
 
 assemble_args()
 {
-    local arg="-p shard=${shard_num} -p client=${client_num} "
+    local arg="-p shard=${shard_num} -p client=${client_num} -p rubble.node.ips=${RUBBLE_NODE_IPS} -p rubble.replicator.addr=${RUBBLE_CLIENT_IP}:${replicator_port} "
     for (( i=0; i<${shard_num}; i++ ))
     do
         local port=$(($shard_port + $i))
-        local head_ip="10.10.1."$(($i % $rf + 2))
-        local tail_ip="10.10.1."$((($i + $rf - 1) % rf + 2))
+        local head_ip="$(rubble_server_ip $(( i % rf )))"
+        local tail_ip="$(rubble_server_ip $(((i + rf - 1) % rf)))"
         arg=$arg"-p head${i}=${head_ip}:${port} -p tail${i}=${tail_ip}:${port} "
     done
 
@@ -167,7 +210,7 @@ relax_cpu()
 {
     for (( i=0; i<${rf}; i++ ))
     do
-        local ip="10.10.1."$(($i + 2))
+        local ip=$(rubble_server_ip "$i")
         local cpu=`ssh_with_retry ${ip} "lscpu;" | grep "NUMA node0 CPU(s)" | awk '{print $(NF)}'`
         ssh_with_retry ${ip} "sudo cgset -r cpuset.cpus=${cpu} rubble-cpu;"
     done
@@ -183,7 +226,7 @@ wait_pending_jobs()
 
         for (( j=0; j<${rf}; j++ ))
         do
-            local ip="10.10.1."$((($i + $j) % $rf + 2))
+            local ip="$(rubble_server_ip $(((i + j) % rf)))"
             ssh_with_retry ${ip} "cd ${rubble_dir}; bash wait-pending-jobs.sh ${db_dir};" &
             pid[$(($i * $rf + $j))]=$!
         done
@@ -200,7 +243,7 @@ massacre()
     sudo killall java
     for (( i=0; i<${rf}; i++ ))
     do
-        local ip="10.10.1."$(($i + 2))
+        local ip=$(rubble_server_ip "$i")
         ssh_with_retry ${ip} "sudo killall db_node dstat iostat perf top python3 nethogs;"
     done
 }
@@ -212,9 +255,9 @@ recreate_sst_pool()
     local pid=()
     for (( i=0; i<${rf}; i++ ))
     do
-        local ip="10.10.1."$(($i + 2))
+        local ip=$(rubble_server_ip "$i")
         # 64 MiB sst
-        ssh_with_retry ${ip} "cd ${rubble_dir}; bash verify-sst-pool.sh 67108864 1 5000 ${shard_num} ${rf} 1" >> recover-$i.log 2>&1 &
+        ssh_with_retry ${ip} "cd ${rubble_dir}; bash verify-sst-pool.sh ${RUBBLE_TARGET_FILE_SIZE_BASE} ${RUBBLE_MAX_NUM_MEMS_IN_FLUSH} ${RUBBLE_SST_POOL_SIZE} ${shard_num} ${rf} 1 ${RUBBLE_SST_SLOT_PADDING_BYTES}" >> recover-$i.log 2>&1 &
         pid[$i]=$!
     done
     for i in ${pid[@]}
@@ -238,7 +281,7 @@ process_results()
 
     for (( i=0; i<${rf}; i++ ))
     do
-        local ip="10.10.1."$(($i + 2))
+        local ip=$(rubble_server_ip "$i")
         ssh_with_retry ${ip} "cd ${rubble_dir}; bash save-result.sh ${shard_num} ${suffix} ${username};"
         ssh_with_retry ${ip} "cd ${rubble_dir}; python3 plot-dstat.py ${output_dir}/dstat-${suffix}.csv 10 ${cpu_num};"
         ssh_with_retry ${ip} "cd ${rubble_dir}; python3 plot-iostat.py ${output_dir}/iostat-${suffix}.out 10;"
@@ -251,7 +294,7 @@ get_results()
 {
     for (( i=0; i<${rf}; i++ ))
     do
-        local ip="10.10.1."$(($i + 2))
+        local ip=$(rubble_server_ip "$i")
         scp -o StrictHostKeyChecking=no -r ${USER}@${ip}:${output_dir} ${output_dir}/
         mv ${output_dir}/outputs ${output_dir}/server_$(($i + 1))-${phase}-workload${workload}-clientthreads_${client_num}
         # 删除文件，仅保留 monitor

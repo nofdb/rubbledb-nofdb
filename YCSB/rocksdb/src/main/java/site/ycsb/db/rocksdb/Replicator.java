@@ -51,6 +51,58 @@ public class Replicator {
   private final LongAccumulator maxThreads = new LongAccumulator(Long::sum, 0L);
   private final Thread[] recoverThreads;
   // HEARTBEAT
+
+  private static String propertyOrEnv(String property, String env, String fallback) {
+    String value = props == null ? null : props.getProperty(property);
+    if (value != null && !value.trim().isEmpty()) {
+      return value.trim();
+    }
+    value = System.getenv(env);
+    if (value != null && !value.trim().isEmpty()) {
+      return value.trim();
+    }
+    return fallback;
+  }
+
+  private static String[] configuredRubbleNodeIps(int rf) {
+    String configured = propertyOrEnv("rubble.node.ips", "RUBBLE_NODE_IPS", "");
+    if (!configured.isEmpty()) {
+      String[] parts = configured.trim().split("[,\\s]+");
+      if (parts.length >= rf) {
+        return parts;
+      }
+    }
+
+    String[] defaults = new String[rf];
+    for (int i = 0; i < rf; i++) {
+      defaults[i] = "10.10.1." + (i + 2);
+    }
+    return defaults;
+  }
+
+  private static String configuredRubbleNodeIp(int idx, int rf) {
+    return configuredRubbleNodeIps(rf)[idx];
+  }
+
+  private static String configuredRubbleNodeIpsCsv(int rf) {
+    String[] ips = configuredRubbleNodeIps(rf);
+    StringBuilder builder = new StringBuilder();
+    for (int i = 0; i < ips.length; i++) {
+      if (i > 0) {
+        builder.append(",");
+      }
+      builder.append(ips[i]);
+    }
+    return builder.toString();
+  }
+
+  private static String configuredReplicatorAddr() {
+    return propertyOrEnv("rubble.replicator.addr", "RUBBLE_REPLICATOR_ADDR", "10.10.1.1:50040");
+  }
+
+  private static String shellQuote(String value) {
+    return "'" + value.replace("'", "'\"'\"'") + "'";
+  }
   
   public Replicator() throws IOException {
     this.shardNum = Integer.parseInt(props.getProperty("shard"));
@@ -412,7 +464,7 @@ public class Replicator {
     }
 
     String getAddr(int rid) {
-      String a = "10.10.1." + (2 + (sid + rid) % rf);
+      String a = configuredRubbleNodeIp((sid + rid) % rf, rf);
       String p = "5005" + sid;
 
       if (rid == 0) {
@@ -448,7 +500,12 @@ public class Replicator {
         String cgroupOpts = "cgexec -g cpuset:rubble-cpu -g memory:rubble-mem";
         String log = "shard-" + sid + ".out";
         String listenPort = "5005" + sid;
-        String targetAddr = "10.10.1.1:50040";
+        String targetAddr = configuredReplicatorAddr();
+        String nodeIps = configuredRubbleNodeIpsCsv(rf);
+        String rubbleEnv = "RUBBLE_REPLICATOR_ADDR=" + shellQuote(targetAddr) +
+            " RUBBLE_NODE_IPS=" + shellQuote(nodeIps) +
+            " RUBBLE_RF=" + rf +
+            " RUBBLE_LOCAL_IP=" + shellQuote(ip);
         String primaryIp = getAddr(0);
         int rid = rf - 1;
 
@@ -458,7 +515,7 @@ public class Replicator {
             "cd " + rubbleDir + "; " +
             "rm -rf log/* core*; " +
             "ulimit -n 999999; ulimit -c unlimited; " +
-            "nohup sudo " + cgroupOpts + 
+            "nohup sudo env " + rubbleEnv + " " + cgroupOpts +
             " ./db_node " + listenPort + " " + targetAddr + " " + sid + " " + rid + " " + rf + " " + primaryIp + 
             " > " + log + " 2>&1 &\"";
 

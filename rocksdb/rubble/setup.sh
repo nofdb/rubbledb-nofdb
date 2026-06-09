@@ -2,11 +2,13 @@
 
 set -x
 
-start_from_step=2
-skip_install_driver=0
+start_from_step="${RUBBLE_START_FROM_STEP:-2}"
+skip_install_driver="${RUBBLE_SKIP_INSTALL_DRIVER:-0}"
+skip_misc="${RUBBLE_SKIP_MISC:-0}"
 
 echo "Start from step: ${start_from_step}"
 echo "Skip install driver: ${skip_install_driver}"
+echo "Skip misc: ${skip_misc}"
 
 if [ $# -lt 6 ]; then
     echo "Usage: bash setup.sh username is_mlnx(0/1) shard_num IP-1 IP-2 IP-3 ..."
@@ -16,6 +18,9 @@ fi
 ssh_arg="-o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o ServerAliveInterval=30"
 ssh_down=255
 ssh_up=0
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUBBLE_REPO_ROOT="${RUBBLE_REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
+RUBBLE_REMOTE_SOURCE_ROOT="${RUBBLE_REMOTE_SOURCE_ROOT:-/root/rubbledb-nofdb}"
 
 check_connectivity() {
     status=$1
@@ -36,11 +41,17 @@ check_connectivity() {
 username=$1
 is_mlnx=$2
 shard_num=$3
-repo="https://raw.githubusercontent.com/CS0522/rocksdb-rubbledb"
-branch="rubble"
-script_path="rubble"
 
 shift 3
+
+sync_dir_to_remote() {
+    local src=$1
+    local ip=$2
+    local dst=$3
+
+    ssh $ssh_arg root@$ip "rm -rf ${dst}; mkdir -p ${dst}"
+    COPYFILE_DISABLE=1 tar --format ustar -C "$src" -cf - . | ssh $ssh_arg root@$ip "cd ${dst}; tar -xf -"
+}
 
 # Step 1: configure SSH keys on each node
 log=">> key_setup.log 2>&1"
@@ -48,7 +59,8 @@ if [ "${start_from_step}" -le 1 ]; then
     for ip in $@
     do
         scp $ssh_arg ~/.ssh/id_rsa.pub $username@$ip:~/
-        ssh $ssh_arg $username@$ip "wget ${repo}/${branch}/${script_path}/setup-keys.sh ${log}; sudo bash setup-keys.sh ${log}"
+        scp $ssh_arg "${SCRIPT_DIR}/setup-keys.sh" $username@$ip:~/
+        ssh $ssh_arg $username@$ip "sudo bash setup-keys.sh ${log}"
         ssh $ssh_arg $username@$ip "sudo bash -c \"cat ~/id_rsa.pub >> /root/.ssh/authorized_keys\""
     done
 fi
@@ -59,20 +71,63 @@ ycsb_node=$1
 shift 1
 if [ "${start_from_step}" -le 2 ]; then
     ssh $ssh_arg root@$ycsb_node "sudo apt update ${log}; yes | sudo apt install maven python3-pip ${log}; sudo pip3 install matplotlib ${log}"
-    ssh $ssh_arg root@$ycsb_node "git clone --branch rubble https://github.com/CS0522/YCSB-rubbledb.git YCSB ${log}; cd YCSB; nohup bash build.sh ${log} &"
+    sync_dir_to_remote "${RUBBLE_REPO_ROOT}/YCSB" "$ycsb_node" "/root/YCSB"
+    ssh $ssh_arg root@$ycsb_node "cd /root/YCSB; nohup bash build.sh ${log} &"
 fi
 
 # Step 3: set up Rubble from IP-2 to IP-3
 log=">> rubble_build.log 2>&1"
 rubble_node=$@
+rubble_node_hosts=( "$@" )
 rf=$#
+
+RUBBLE_CLIENT_IP="${RUBBLE_CLIENT_IP:-$ycsb_node}"
+if [ -z "${RUBBLE_NODE_IPS:-}" ]; then
+    RUBBLE_NODE_IPS="$*"
+fi
+RUBBLE_RF="${RUBBLE_RF:-$rf}"
+
+read -r -a rubble_node_internal_ips <<< "${RUBBLE_NODE_IPS//,/ }"
+
+rubble_node_internal_ip() {
+    local idx=$1
+    local value="${rubble_node_internal_ips[$idx]:-${rubble_node_hosts[$idx]}}"
+    printf '%s\n' "$value"
+}
+
+remote_rubble_env() {
+    local local_ip=$1
+    printf 'RUBBLE_DATA_DEVICE=%q RUBBLE_APPROVED_DATA_DEVICE=%q RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_LOCAL_IP=%q RUBBLE_SST_PARTITION_BUDGET_GIB=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q ' \
+        "${RUBBLE_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-/dev/nvme1n1}}" \
+        "${RUBBLE_APPROVED_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-/dev/nvme1n1}}" \
+        "$RUBBLE_CLIENT_IP" \
+        "$RUBBLE_NODE_IPS" \
+        "$RUBBLE_RF" \
+        "$local_ip" \
+        "${RUBBLE_SST_PARTITION_BUDGET_GIB:-400}" \
+        "${RUBBLE_TARGET_FILE_SIZE_BASE:-67108864}" \
+        "${RUBBLE_MAX_NUM_MEMS_IN_FLUSH:-1}" \
+        "${RUBBLE_SST_POOL_SIZE:-5000}" \
+        "${RUBBLE_SST_SLOT_PADDING_BYTES:-5242880}"
+}
+
 if [ "${start_from_step}" -le 3 ]; then
-    for ip in $rubble_node
-    do
-        ssh $ssh_arg root@$ip "wget ${repo}/${branch}/${script_path}/helper.sh ${log};"
-        ssh $ssh_arg root@$ip "wget ${repo}/${branch}/${script_path}/setup-rubble.sh ${log}; bash setup-rubble.sh ${shard_num} ${rf} ${log}; umount /mnt/data" &
+    setup_pids=()
+    for (( i=0; i<rf; i++ )); do
+        ip=${rubble_node_hosts[$i]}
+        local_ip=$(rubble_node_internal_ip "$i")
+        env_cmd=$(remote_rubble_env "$local_ip")
+        sync_dir_to_remote "${RUBBLE_REPO_ROOT}/rocksdb" "$ip" "${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb"
+        ssh $ssh_arg root@$ip "cp ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble/helper.sh /root/helper.sh; cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} RUBBLE_ROCKSDB_SOURCE=${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb bash setup-rubble.sh ${shard_num} ${rf} ${log}; setup_rc=\$?; umount /mnt/data >/dev/null 2>&1 || true; exit \$setup_rc" &
+        setup_pids+=( "$!" )
     done
-    wait
+    setup_rc=0
+    for setup_pid in "${setup_pids[@]}"; do
+        wait "$setup_pid" || setup_rc=1
+    done
+    if [ "$setup_rc" -ne 0 ]; then
+        exit "$setup_rc"
+    fi
 fi
 
 # Step 4: set up NVMeoF
@@ -81,11 +136,10 @@ log=">> iommu.log 2>&1"
 if [ "${skip_install_driver}" -eq 0 ]; then
     for ip in $rubble_node
     do
-        ssh $ssh_arg root@$ip "wget ${repo}/${branch}/${script_path}/set-iommu.sh ${log}"
         if [ $is_mlnx -eq 0 ]; then
-            ssh $ssh_arg root@$ip "bash set-iommu.sh on ${log}" &
+            ssh $ssh_arg root@$ip "cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; bash set-iommu.sh on ${log}" &
         else
-            ssh $ssh_arg root@$ip "bash set-iommu.sh off ${log}" &
+            ssh $ssh_arg root@$ip "cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; bash set-iommu.sh off ${log}" &
         fi
     done
     wait
@@ -104,7 +158,7 @@ if [ "${skip_install_driver}" -eq 0 ]; then
             param="1"
             script_name="install-broadcom-driver.sh"
         fi
-        ssh $ssh_arg root@$ip "wget ${repo}/${branch}/${script_path}/${script_name} ${log}; nohup bash ${script_name} ${param} ${log} &"
+        ssh $ssh_arg root@$ip "cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; nohup bash ${script_name} ${param} ${log} &"
     done
     # 这里老是会被阻塞住，得手动再关闭一次 Server 节点
     # 修改为只检测第一个节点是否关机
@@ -113,7 +167,7 @@ if [ "${skip_install_driver}" -eq 0 ]; then
     if [ $is_mlnx -eq 0 ]; then
         param="2"
         for ip in $rubble_node; do
-            ssh $ssh_arg root@$ip "nohup bash ${script_name} ${param} ${log} &"
+            ssh $ssh_arg root@$ip "cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; nohup bash ${script_name} ${param} ${log} &"
         done
     fi
 fi
@@ -121,14 +175,15 @@ fi
 # Step 4c: each node nvme-connects to its successor
 log=">> nvmeof.log 2>&1"
 if [ "${start_from_step}" -le 4 ]; then
-    for ip in $rubble_node
-    do
-        ssh $ssh_arg root@$ip "wget ${repo}/${branch}/${script_path}/setup-nvmeof.sh ${log}; bash setup-nvmeof.sh target ${is_mlnx} ${rf} ${log}" &
+    for (( i=0; i<rf; i++ )); do
+        ip=${rubble_node_hosts[$i]}
+        local_ip=$(rubble_node_internal_ip "$i")
+        env_cmd=$(remote_rubble_env "$local_ip")
+        ssh $ssh_arg root@$ip "cp ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble/helper.sh /root/helper.sh; cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} bash setup-nvmeof.sh target ${is_mlnx} ${rf} ${log}" &
     done
     wait
 fi
 
-rubble_node=( "$@" )
 if [ "${start_from_step}" -le 4 ]; then
     for (( i=0; i<$rf; i++))
     do
@@ -137,10 +192,11 @@ if [ "${start_from_step}" -le 4 ]; then
         do
             if [ $j -ne $i ]
             then
-                k=$(( j + 2 ))
-                ip=${rubble_node[$i]}
-                next_ip='10.10.1.'$k
-                ssh $ssh_arg root@$ip "bash setup-nvmeof.sh host ${next_ip} ${nvme_id} ${log}"
+                ip=${rubble_node_hosts[$i]}
+                local_ip=$(rubble_node_internal_ip "$i")
+                next_ip=$(rubble_node_internal_ip "$j")
+                env_cmd=$(remote_rubble_env "$local_ip")
+                ssh $ssh_arg root@$ip "cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} bash setup-nvmeof.sh host ${next_ip} ${nvme_id} ${log}"
                 nvme_id=$(( nvme_id + 1 ))
             fi
         done
@@ -148,13 +204,15 @@ if [ "${start_from_step}" -le 4 ]; then
 fi
 
 # Step 5: misc
-for ip in ${rubble_node[@]}
-do
-    ssh $ssh_arg root@$ip "mkswap /dev/sda4; swapon /dev/sda4;"
-    ssh $ssh_arg root@$ip "bash -c 'echo core.%e.%p > /proc/sys/kernel/core_pattern'"
-    ssh $ssh_arg root@$ip "mkdir ~/.config/procps"
-    scp $ssh_arg toprc root@$ip:~/.config/procps/
-    scp $ssh_arg dstat root@$ip:/usr/bin/dstat
-done
+if [ "${skip_misc}" -eq 0 ]; then
+    for ip in ${rubble_node_hosts[@]}
+    do
+        ssh $ssh_arg root@$ip "mkswap /dev/sda4; swapon /dev/sda4;"
+        ssh $ssh_arg root@$ip "bash -c 'echo core.%e.%p > /proc/sys/kernel/core_pattern'"
+        ssh $ssh_arg root@$ip "mkdir ~/.config/procps"
+        scp $ssh_arg "${SCRIPT_DIR}/toprc" root@$ip:~/.config/procps/
+        scp $ssh_arg "${SCRIPT_DIR}/dstat" root@$ip:/usr/bin/dstat
+    done
+fi
 
 echo "Done!"

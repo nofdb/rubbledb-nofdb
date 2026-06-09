@@ -3,7 +3,10 @@
 #include <string>
 #include <iostream>
 #include <cstring>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <fcntl.h>
 #include <vector>
@@ -15,6 +18,26 @@
 using std::string;
 using std::vector;
 using rocksdb::LoadOptionsFromFile;
+
+constexpr uint64_t kNoFDBRubbleSstPadLen = 5ULL << 20;
+constexpr int kNoFDBRubblePreallocatedSstPoolSize = 5000;
+
+inline int NoFDBRubbleEnvInt(const char* name, int default_value) {
+   const char* value = std::getenv(name);
+   if (value == nullptr || *value == '\0') {
+      return default_value;
+   }
+
+   char* end = nullptr;
+   long parsed = std::strtol(value, &end, 10);
+   if (end == value || *end != '\0' || parsed <= 0 ||
+       parsed > std::numeric_limits<int>::max()) {
+      std::cerr << "Ignoring invalid " << name << "=" << value
+                << "; using " << default_value << std::endl;
+      return default_value;
+   }
+   return static_cast<int>(parsed);
+}
 
 const char* ParseCmdPara( char* argv,const char* para) {
    auto p_target = std::strstr(argv,para);
@@ -242,7 +265,9 @@ rocksdb::DB* GetDBInstance(const string& db_path, const string& sst_dir,
       db_options.disallow_flush_on_secondary = true;
 
       db_options.max_num_mems_in_flush = 1;
-      db_options.sst_pad_len = 1 << 20;
+      db_options.sst_pad_len = NoFDBRubbleEnvInt(
+            "RUBBLE_SST_SLOT_PADDING_BYTES",
+            static_cast<int>(kNoFDBRubbleSstPadLen));
       db_options.piggyback_version_edits = false;
       db_options.edits = std::make_shared<Edits>();
 
@@ -250,9 +275,11 @@ rocksdb::DB* GetDBInstance(const string& db_path, const string& sst_dir,
       //    assert(db_options.target_address != "");
       //    db_options.sync_client = std::make_shared<SyncClient>(db_options.channel);
       // }
-      // a default LSM tree has up to 4448 SST files (4 L0, 4 L1, 40 L2, 400 L3, 4000 L4 files)
-      // but we target 16GB per instance, so only need 1000 files at L4
-      db_options.preallocated_sst_pool_size = 1448;
+      // The NoFDB harness preallocates SST slots during setup; smoke runs can
+      // intentionally use a smaller pool than paper-current runs.
+      db_options.preallocated_sst_pool_size = NoFDBRubbleEnvInt(
+            "RUBBLE_SST_POOL_SIZE",
+            kNoFDBRubblePreallocatedSstPoolSize);
       // db_options.preallocated_sst_pool_size = db_options.db_paths.front().target_size / (((cf_options.write_buffer_size >> 20) + 1) << 20);
       db_options.sst_bit_map = std::make_shared<SstBitMap>(
             db_options.preallocated_sst_pool_size, 
@@ -295,4 +322,3 @@ rocksdb::DB* GetDBInstance(const string& db_path, const string& sst_dir,
    assert(s.ok());
    return db;
 }
-

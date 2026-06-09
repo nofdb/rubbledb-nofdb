@@ -1,11 +1,21 @@
 #!/bin/bash
 
-sfdisk /dev/nvme0n1 < partition.dump
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "${SCRIPT_DIR}/helper.sh" ]; then
+    source "${SCRIPT_DIR}/helper.sh"
+else
+    source /root/helper.sh
+fi
 
-yes | mkfs.ext4 /dev/nvme0n1p1
-yes | mkfs.ext4 /dev/nvme0n1p2
+partition_dump="${RUBBLE_PARTITION_DUMP:-partition.dump}"
+assert_approved_data_device "$RUBBLE_DATA_DEVICE"
 
-mkdir /mnt/data /mnt/sst
+sfdisk "$RUBBLE_DATA_DEVICE" < "$partition_dump"
 
-mount /dev/nvme0n1p1 /mnt/data
-mount /dev/nvme0n1p2 /mnt/sst
+yes | mkfs.ext4 "$( device_partition "$RUBBLE_DATA_DEVICE" 1 )"
+yes | mkfs.ext4 "$( device_partition "$RUBBLE_DATA_DEVICE" 2 )"
+
+mkdir -p /mnt/data /mnt/sst
+
+mount "$( device_partition "$RUBBLE_DATA_DEVICE" 1 )" /mnt/data
+mount "$( device_partition "$RUBBLE_DATA_DEVICE" 2 )" /mnt/sst

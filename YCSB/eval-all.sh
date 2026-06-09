@@ -11,6 +11,10 @@ shard_num=$2
 rf=$3
 is_mlnx=$4
 suffix=$5
+RUBBLE_TARGET_FILE_SIZE_BASE="${RUBBLE_TARGET_FILE_SIZE_BASE:-67108864}"
+RUBBLE_MAX_NUM_MEMS_IN_FLUSH="${RUBBLE_MAX_NUM_MEMS_IN_FLUSH:-1}"
+RUBBLE_SST_POOL_SIZE="${RUBBLE_SST_POOL_SIZE:-5000}"
+RUBBLE_SST_SLOT_PADDING_BYTES="${RUBBLE_SST_SLOT_PADDING_BYTES:-5242880}"
 
 workload=("a" "b" "c" "d" "e" "f" "g")
 
@@ -176,7 +180,7 @@ recover_all_nodes()
     for (( i=0; i<${rf}; i++ ))
     do
         local ip="10.10.1."$(($i + 2))
-        ssh_with_retry ${ip} "cd $rubble_dir; bash verify-sst-pool.sh 16777216 1 5000 $shard_num $rf 1" >> recover-$i.log 2>&1 &
+        ssh_with_retry ${ip} "cd $rubble_dir; bash verify-sst-pool.sh ${RUBBLE_TARGET_FILE_SIZE_BASE} ${RUBBLE_MAX_NUM_MEMS_IN_FLUSH} ${RUBBLE_SST_POOL_SIZE} $shard_num $rf 1 ${RUBBLE_SST_SLOT_PADDING_BYTES}" >> recover-$i.log 2>&1 &
         pid[$i]=$!
     done
     for i in ${pid[@]}

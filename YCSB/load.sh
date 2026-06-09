@@ -4,4 +4,11 @@ if [ $# -lt 6 ]; then
 fi
 
 rm -rf null
-./bin/ycsb.sh load rocksdb -s -P workloads/workload$1 -p rocksdb.dir=null -p replicator=$2 -p shard=$3 -p status.interval=$4 -p target=$5 -threads $6
+extra_props=()
+if [ -n "${RUBBLE_YCSB_RECORD_COUNT:-}" ]; then
+    extra_props+=("-p" "recordcount=${RUBBLE_YCSB_RECORD_COUNT}")
+fi
+if [ -n "${RUBBLE_YCSB_OPERATION_COUNT:-}" ]; then
+    extra_props+=("-p" "operationcount=${RUBBLE_YCSB_OPERATION_COUNT}")
+fi
+./bin/ycsb.sh load rocksdb -s -P workloads/workload$1 -p rocksdb.dir=null -p replicator=$2 -p shard=$3 -p status.interval=$4 -p target=$5 "${extra_props[@]}" -threads $6
