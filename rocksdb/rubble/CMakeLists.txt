@@ -170,6 +170,7 @@ foreach(_target
     ${rubble_server}
     ${async_kv_server}
     "${ROCKSDB_DIR}/test_util/sync_point.cc"
+    "${ROCKSDB_DIR}/test_util/sync_point_impl.cc"
     "${ROCKSDB_DIR}/rubble/rubble_kv_store.pb.cc"
     "${ROCKSDB_DIR}/rubble/rubble_kv_store.grpc.pb.cc"
   )
