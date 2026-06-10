@@ -5,6 +5,8 @@
 
 #include "test_util/sync_point_impl.h"
 
+#include "port/port.h"
+
 #ifndef NDEBUG
 namespace ROCKSDB_NAMESPACE {
 
