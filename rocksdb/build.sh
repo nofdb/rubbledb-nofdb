@@ -11,8 +11,24 @@ rm -rf cmake-build-debug CMakeCache.txt CMakeFiles cmake_install.cmake
 cd ${ROCKSDB_DIR}/rubble
 rm -rf cmake-build-debug CMakeCache.txt CMakeFiles cmake_install.cmake
 
-cd ${ROCKSDB_DIR}/protos
-make rubble_grpc_srcs
+PROTOC="${RUBBLE_PROTOC:-/root/bin/protoc}"
+GRPC_CPP_PLUGIN="${RUBBLE_GRPC_CPP_PLUGIN:-/root/bin/grpc_cpp_plugin}"
+if [ ! -x "${PROTOC}" ]; then
+    PROTOC="$(command -v protoc || true)"
+fi
+if [ ! -x "${GRPC_CPP_PLUGIN}" ]; then
+    GRPC_CPP_PLUGIN="$(command -v grpc_cpp_plugin || true)"
+fi
+if [ -z "${PROTOC}" ] || [ -z "${GRPC_CPP_PLUGIN}" ]; then
+    echo "missing protoc or grpc_cpp_plugin" >&2
+    exit 1
+fi
+"${PROTOC}" \
+    --proto_path="${ROCKSDB_DIR}/protos" \
+    --cpp_out="${ROCKSDB_DIR}/rubble" \
+    --grpc_out="${ROCKSDB_DIR}/rubble" \
+    --plugin=protoc-gen-grpc="${GRPC_CPP_PLUGIN}" \
+    "${ROCKSDB_DIR}/protos/rubble_kv_store.proto"
 
 cd ${ROCKSDB_DIR}
 cmake .
@@ -31,4 +47,3 @@ cd ${ROCKSDB_DIR}/rubble
 cmake .
 make clean || true
 make -j${NUM_JOBS}
-

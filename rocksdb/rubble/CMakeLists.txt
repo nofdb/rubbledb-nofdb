@@ -169,6 +169,8 @@ foreach(_target
   add_executable(${_target} "${_target}.cc"
     ${rubble_server}
     ${async_kv_server}
+    "${ROCKSDB_DIR}/rubble/rubble_kv_store.pb.cc"
+    "${ROCKSDB_DIR}/rubble/rubble_kv_store.grpc.pb.cc"
   )
   target_link_libraries(${_target}
     nlohmann_json::nlohmann_json
