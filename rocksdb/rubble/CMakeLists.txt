@@ -174,6 +174,10 @@ foreach(_target
     "${ROCKSDB_DIR}/rubble/rubble_kv_store.pb.cc"
     "${ROCKSDB_DIR}/rubble/rubble_kv_store.grpc.pb.cc"
   )
+  target_compile_definitions(${_target} PRIVATE
+    OS_LINUX
+    ROCKSDB_PLATFORM_POSIX
+    ROCKSDB_LIB_IO_POSIX)
   target_link_libraries(${_target}
     nlohmann_json::nlohmann_json
     ${_REFLECTION}
