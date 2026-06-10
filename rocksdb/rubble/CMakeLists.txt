@@ -169,6 +169,7 @@ foreach(_target
   add_executable(${_target} "${_target}.cc"
     ${rubble_server}
     ${async_kv_server}
+    "${ROCKSDB_DIR}/test_util/sync_point.cc"
     "${ROCKSDB_DIR}/rubble/rubble_kv_store.pb.cc"
     "${ROCKSDB_DIR}/rubble/rubble_kv_store.grpc.pb.cc"
   )
