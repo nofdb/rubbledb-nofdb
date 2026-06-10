@@ -48,6 +48,7 @@ shard_port=50050
 rubble_dir="/mnt/data/rocksdb/rubble"
 # add ssh args
 ssh_arg="-o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -Tq"
+scp_arg="-o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -q"
 
 # 添加 outputs 目录
 output_dir="/users/${username}/outputs"
@@ -81,7 +82,7 @@ ssh_with_retry()
 {
     local ip=$1
     local cmd=$2
-    until ssh ${USER}@${ip} "$cmd exit 0"
+    until ssh ${ssh_arg} ${USER}@${ip} "$cmd exit 0"
     do
         sleep 1
     done
@@ -91,7 +92,7 @@ ssh_without_retry()
 {
     local ip=$1
     local cmd=$2
-    ssh ${USER}@${ip} "$cmd exit 0"
+    ssh ${ssh_arg} ${USER}@${ip} "$cmd exit 0"
 }
 
 start_server_cpu_monitor()
@@ -295,7 +296,7 @@ get_results()
     for (( i=0; i<${rf}; i++ ))
     do
         local ip=$(rubble_server_ip "$i")
-        scp -o StrictHostKeyChecking=no -r ${USER}@${ip}:${output_dir} ${output_dir}/
+        scp ${scp_arg} -r ${USER}@${ip}:${output_dir} ${output_dir}/
         mv ${output_dir}/outputs ${output_dir}/server_$(($i + 1))-${phase}-workload${workload}-clientthreads_${client_num}
         # 删除文件，仅保留 monitor
         sudo rm -rf ${output_dir}/server_$(($i + 1))-${phase}-workload${workload}-clientthreads_${client_num}/top*
