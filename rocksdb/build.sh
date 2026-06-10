@@ -31,7 +31,7 @@ fi
     "${ROCKSDB_DIR}/protos/rubble_kv_store.proto"
 
 cd ${ROCKSDB_DIR}
-cmake .
+cmake -DFAIL_ON_WARNINGS=OFF .
 make clean || true
 make -j${NUM_JOBS} rocksdb
 if [ ! -f "${ROCKSDB_DIR}/librocksdb.a" ]; then
