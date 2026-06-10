@@ -23,6 +23,7 @@ RUBBLE_TARGET_FILE_SIZE_BASE="${RUBBLE_TARGET_FILE_SIZE_BASE:-67108864}"
 RUBBLE_MAX_NUM_MEMS_IN_FLUSH="${RUBBLE_MAX_NUM_MEMS_IN_FLUSH:-1}"
 RUBBLE_SST_POOL_SIZE="${RUBBLE_SST_POOL_SIZE:-5000}"
 RUBBLE_SST_SLOT_PADDING_BYTES="${RUBBLE_SST_SLOT_PADDING_BYTES:-5242880}"
+RUBBLE_SKIP_LEGACY_POSTPROCESS="${RUBBLE_SKIP_LEGACY_POSTPROCESS:-0}"
 RUBBLE_CLIENT_IP="${RUBBLE_CLIENT_IP:-10.10.1.1}"
 RUBBLE_RF="${RUBBLE_RF:-${rf}}"
 if [ -z "${RUBBLE_NODE_IPS:-}" ]; then
@@ -241,7 +242,15 @@ wait_pending_jobs()
 
 massacre()
 {
-    sudo killall java
+    sudo killall java > /dev/null 2>&1 || true
+    for (( t=0; t<50; t++ ))
+    do
+        if ! pgrep -x java > /dev/null 2>&1
+        then
+            break
+        fi
+        sleep 0.1
+    done
     for (( i=0; i<${rf}; i++ ))
     do
         local ip=$(rubble_server_ip "$i")
@@ -373,7 +382,13 @@ kill_server_cpu_monitor
 # 7. save results and plot figures
 start_cut=1000
 end_cut=300
-process_results ${start_cut} ${end_cut}
+if [ "${RUBBLE_SKIP_LEGACY_POSTPROCESS}" != "1" ]; then
+    process_results ${start_cut} ${end_cut}
 
-# 8. get remote node's result
-get_results
+    # 8. get remote node's result
+    get_results
+else
+    grep Throughput ycsb.out || true
+    cp ycsb.out ${output_dir}/ycsb-${suffix}.out 2>/dev/null || true
+    cp replicator.out ${output_dir}/replicator-${suffix}.out 2>/dev/null || true
+fi

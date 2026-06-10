@@ -30,6 +30,15 @@ import java.sql.Timestamp;
  * @author Haoyu Li.
  */
 public class Replicator {
+  private static final String DEFAULT_RUBBLE_SSH_OPTS =
+      "-o BatchMode=yes " +
+      "-o ConnectTimeout=10 " +
+      "-o ServerAliveInterval=30 " +
+      "-o ServerAliveCountMax=6 " +
+      "-o StrictHostKeyChecking=no " +
+      "-o UserKnownHostsFile=/dev/null " +
+      "-o LogLevel=ERROR";
+  private static final long DEFAULT_RUBBLE_SSH_RETRY_SLEEP_MS = 1000L;
   private final int shardNum;
   private final int clientNum;
   private static Properties props;
@@ -50,6 +59,7 @@ public class Replicator {
   private final LongAccumulator opssent = new LongAccumulator(Long::sum, 0L); 
   private final LongAccumulator maxThreads = new LongAccumulator(Long::sum, 0L);
   private final Thread[] recoverThreads;
+  private volatile boolean stopping = false;
   // HEARTBEAT
 
   private static String propertyOrEnv(String property, String env, String fallback) {
@@ -100,8 +110,32 @@ public class Replicator {
     return propertyOrEnv("rubble.replicator.addr", "RUBBLE_REPLICATOR_ADDR", "10.10.1.1:50040");
   }
 
+  private static String configuredSshOpts() {
+    return propertyOrEnv("rubble.ssh.opts", "RUBBLE_SSH_OPTS", DEFAULT_RUBBLE_SSH_OPTS);
+  }
+
+  private static long configuredSshRetrySleepMs() {
+    String value = propertyOrEnv("rubble.ssh.retry.sleep.ms", "RUBBLE_SSH_RETRY_SLEEP_MS",
+        Long.toString(DEFAULT_RUBBLE_SSH_RETRY_SLEEP_MS));
+    try {
+      return Long.parseLong(value);
+    } catch (NumberFormatException e) {
+      return DEFAULT_RUBBLE_SSH_RETRY_SLEEP_MS;
+    }
+  }
+
   private static String shellQuote(String value) {
     return "'" + value.replace("'", "'\"'\"'") + "'";
+  }
+
+  private static String sshCommand(String ip, String remoteCommand) {
+    String opts = configuredSshOpts();
+    if (opts == null) {
+      opts = "";
+    }
+    opts = opts.trim();
+    String optsPart = opts.isEmpty() ? "" : " " + opts;
+    return "ssh" + optsPart + " " + shellQuote("root@" + ip) + " " + shellQuote(remoteCommand);
   }
   
   public Replicator() throws IOException {
@@ -131,6 +165,8 @@ public class Replicator {
       // We only support tail recovery right now
       // TODO: support head and middle failures
       this.recoverThreads[i] = new Thread(new RecoverThread(i, tailNode[i]));
+      this.recoverThreads[i].setName("rubble-recover-" + i);
+      this.recoverThreads[i].setDaemon(true);
     }
   }
 
@@ -157,6 +193,12 @@ public class Replicator {
   }
 
   public void stop() throws InterruptedException {
+    stopping = true;
+    for (int i = 0; i < shardNum; i++) {
+      if (recoverThreads[i] != null) {
+        recoverThreads[i].interrupt();
+      }
+    }
     if (server != null) {
       threadPoolExecutor.shutdownNow();
       server.shutdown().awaitTermination(30, TimeUnit.SECONDS);
@@ -167,6 +209,11 @@ public class Replicator {
       }
       if (tailChannel[i] != null) {
         tailChannel[i].shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+      }
+    }
+    for (int i = 0; i < shardNum; i++) {
+      if (recoverThreads[i] != null) {
+        recoverThreads[i].join(1000);
       }
     }
   }
@@ -407,37 +454,80 @@ public class Replicator {
     }
 
     public void run() {
-      while (true) {
-        detect(true);
-        detect(false);
+      while (!stopping && !Thread.currentThread().isInterrupted()) {
+        if (!detect(true)) {
+          return;
+        }
+        if (!detect(false)) {
+          return;
+        }
+        if (stopping || Thread.currentThread().isInterrupted()) {
+          return;
+        }
         recover();
       }
     }
 
-    private void detect(boolean alive) {
-      try{
-        String neg = alive ? "" : "!";
+    private boolean detect(boolean alive) {
+      while (!stopping && !Thread.currentThread().isInterrupted()) {
+        Process process = null;
+        try {
+          String neg = alive ? "" : "!";
 
-        String cmd = "ssh root@" + ip + " " +
-            "\"while true; do " +
-            "    if " + neg + " ps aux | grep 'db_node 5005" + sid + "' | grep -v grep > /dev/null; then " + 
-            "      break; " +
-            "    fi; " +
-            "    sleep 1; " +
-            "done\"";
+          String remoteCommand =
+              "while true; do " +
+              "    if " + neg + " ps aux | grep 'db_node 5005" + sid + "' | grep -v grep > /dev/null; then " +
+              "      break; " +
+              "    fi; " +
+              "    sleep 1; " +
+              "done";
+          String cmd = sshCommand(ip, remoteCommand);
 
-        System.out.println("Detecting " + cmd);
+          System.out.println("Detecting " + cmd);
 
-        ProcessBuilder builder = new ProcessBuilder("sh", "-c", cmd);
-        builder.redirectErrorStream(true);
-        Process process = builder.start();
-        
-        int exitCode = process.waitFor();
+          ProcessBuilder builder = new ProcessBuilder("sh", "-c", cmd);
+          builder.inheritIO();
+          process = builder.start();
 
-        System.out.println("Detected shard " + sid + " alive " + alive + " on " + ip + " with code " + exitCode);
-      } catch (IOException | InterruptedException e) {
-        e.printStackTrace();
+          while (!process.waitFor(200, TimeUnit.MILLISECONDS)) {
+            if (stopping || Thread.currentThread().isInterrupted()) {
+              process.destroyForcibly();
+              return false;
+            }
+          }
+          int exitCode = process.exitValue();
+
+          System.out.println("Detected shard " + sid + " alive " + alive + " on " + ip + " with code " + exitCode);
+          if (exitCode == 0) {
+            return true;
+          }
+
+          System.err.println("SSH detect command failed for shard " + sid + " on " + ip +
+              " with code " + exitCode + "; retrying without triggering recovery");
+          Thread.sleep(configuredSshRetrySleepMs());
+        } catch (IOException e) {
+          e.printStackTrace();
+          if (stopping || Thread.currentThread().isInterrupted()) {
+            return false;
+          }
+          try {
+            Thread.sleep(configuredSshRetrySleepMs());
+          } catch (InterruptedException interrupted) {
+            if (process != null) {
+              process.destroyForcibly();
+            }
+            Thread.currentThread().interrupt();
+            return false;
+          }
+        } catch (InterruptedException e) {
+          if (process != null) {
+            process.destroyForcibly();
+          }
+          Thread.currentThread().interrupt();
+          return false;
+        }
       }
+      return false;
     }
 
     private void initStub() {
@@ -493,7 +583,7 @@ public class Replicator {
       System.out.println("[removeTail] Tell new head to remove the failed tail");
     }
 
-    private void launchTail() {
+    private boolean launchTail() {
       try {        
         String dbDir = "/mnt/data/db/shard-" + sid;
         String rubbleDir = "/mnt/data/rocksdb/rubble";
@@ -509,27 +599,33 @@ public class Replicator {
         String primaryIp = getAddr(0);
         int rid = rf - 1;
 
-        String cmd = "ssh root@" + ip + " " +
-            "\"cd " + dbDir + "; " +
+        String remoteCommand =
+            "cd " + dbDir + "; " +
             "rm -rf db/* sst_dir/* shard-" + sid + ".out; " +
             "cd " + rubbleDir + "; " +
             "rm -rf log/* core*; " +
             "ulimit -n 999999; ulimit -c unlimited; " +
             "nohup sudo env " + rubbleEnv + " " + cgroupOpts +
             " ./db_node " + listenPort + " " + targetAddr + " " + sid + " " + rid + " " + rf + " " + primaryIp + 
-            " > " + log + " 2>&1 &\"";
+            " > " + log + " 2>&1 &";
+        String cmd = sshCommand(ip, remoteCommand);
 
         System.out.println("Launching new tail " + cmd);
 
         ProcessBuilder builder = new ProcessBuilder("sh", "-c", cmd);
-        builder.redirectErrorStream(true);
+        builder.inheritIO();
         Process process = builder.start();
         
         int exitCode = process.waitFor();
 
         System.out.println("Launched new tail for shard " + sid + " on " + ip + " with code " + exitCode);
-      } catch (IOException | InterruptedException e) {
+        return exitCode == 0;
+      } catch (IOException e) {
         e.printStackTrace();
+        return false;
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return false;
       }
     }
 
@@ -541,7 +637,11 @@ public class Replicator {
           .build();
 
       // 1. Launch a fresh node as the new tail
-      launchTail();
+      if (!launchTail()) {
+        System.err.println("[insertTail] Failed to launch new tail for shard " + sid +
+            " on " + ip + "; skip INSERT_TAIL");
+        return;
+      }
 
       // 2. Tell the old tail to sync with the new tail
       newTailStub.recover(request);
