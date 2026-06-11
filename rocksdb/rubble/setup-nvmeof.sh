@@ -85,7 +85,7 @@ setup_as_host() {
     nvme disconnect -n $subsys >/dev/null 2>&1 || true
     local before=`nvme list`
     local before_names
-    before_names="$(lsblk -dn -o NAME | grep -E '^nvme[0-9]+n1$' || true)"
+    before_names="$(lsblk -dn -o NAME | grep -E '^nvme[0-9]+n[0-9]+$' || true)"
 
     nvme discover -t rdma -a $target_ip -s 4420
     nvme connect -t rdma -n $subsys -a $target_ip -s 4420
@@ -103,7 +103,7 @@ setup_as_host() {
                 remote_disk="/dev/$name"
                 break
             fi
-        done < <(lsblk -dn -o NAME | grep -E '^nvme[0-9]+n1$' || true)
+        done < <(lsblk -dn -o NAME | grep -E '^nvme[0-9]+n[0-9]+$' || true)
 
         if [ -n "$remote_disk" ]; then
             break
