@@ -179,6 +179,45 @@ launch_all_nodes()
     done
 }
 
+launch_existing_nodes()
+{
+    for (( i=0; i<${rf}; i++ ))
+    do
+        local ip=$(rubble_server_ip "$i")
+        ssh_without_retry ${ip} "cd ${rubble_dir}; sudo pkill -f server_start_monitor; sudo pkill -f server_kill_monitor;"
+        ssh_with_retry ${ip} "cd ${rubble_dir}; sudo killall db_node dstat iostat perf top python3 nethogs > /dev/null 2>&1;"
+        ssh_with_retry ${ip} "cd ${rubble_dir}; sudo bash change-mode.sh ${mode} 1 4;"
+    done
+    set_cgroups
+
+    for (( i=0; i<${shard_num}; i++ ))
+    do
+        local port=$(($shard_port + $i))
+        local primary_ip="$(rubble_server_ip $(( i % rf ))):$port"
+
+        for (( j=0; j<${rf}; j++ ))
+        do
+            local ip="$(rubble_server_ip $(((i + j) % rf)))"
+            if [ $j -eq $(($rf - 1)) ]
+            then
+                local next_ip="${RUBBLE_CLIENT_IP}:${replicator_port}"
+            else
+                local next_ip="$(rubble_server_ip $(((i + j + 1) % rf))):$port"
+            fi
+            launch_node $ip $port ${next_ip} $i $j $primary_ip
+        done
+    done
+}
+
+start_replicator()
+{
+    sudo killall java > /dev/null 2>&1 || true
+    replicator_args=$(assemble_args)
+    ./bin/ycsb.sh replicator rocksdb -s -P workloads/workload${workload} \
+        -p port=$replicator_port $replicator_args -p replica=$rf \
+        -p rubble.recovery.enabled=${RUBBLE_RECOVERY_ENABLED:-false} > replicator.out 2>&1 &
+}
+
 record_stats()
 {
     for (( i=0; i<${rf}; i++ ))
@@ -345,10 +384,7 @@ mkdir -p "${output_dir}/figures"
 launch_all_nodes
 
 # 2. start the replicator
-sudo killall java
-replicator_args=$(assemble_args)
-./bin/ycsb.sh replicator rocksdb -s -P workloads/workload${workload} \
-    -p port=$replicator_port $replicator_args -p replica=$rf > replicator.out 2>&1 &
+start_replicator
 
 # 3. load the database
 # update_workload_file
@@ -357,10 +393,13 @@ echo "" > ycsb.out
 if [ $phase != load ]; then
     relax_cpu
 
-    RUBBLE_YCSB_SKIP_TERMINATION=1 \
-        bash load.sh $workload localhost:$replicator_port $shard_num $sleep_ms 120000 $client_num > ycsb.out 2>&1
+    bash load.sh $workload localhost:$replicator_port $shard_num $sleep_ms 120000 $client_num > ycsb.out 2>&1
 
     wait_pending_jobs
+
+    massacre
+    launch_existing_nodes
+    start_replicator
 
     set_cgroups
 fi

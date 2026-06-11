@@ -206,7 +206,7 @@ public class DBWrapper extends DB {
 
         opsdone.accumulate(batchSize);
 
-        if (opsdone.intValue() == opcount) {
+        if (!skipTermination && opsdone.intValue() == opcount) {
           synchronized(requestObserver) {
             if (!onCompletedCalled) {
               for (int i = 0; i < shardNum; i++) {

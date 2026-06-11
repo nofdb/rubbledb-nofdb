@@ -59,6 +59,7 @@ public class Replicator {
   private final LongAccumulator opssent = new LongAccumulator(Long::sum, 0L); 
   private final LongAccumulator maxThreads = new LongAccumulator(Long::sum, 0L);
   private final Thread[] recoverThreads;
+  private final boolean recoveryEnabled;
   private volatile boolean stopping = false;
   // HEARTBEAT
 
@@ -153,6 +154,8 @@ public class Replicator {
     serverBuilder.maxInboundMessageSize(128 * 1024 * 1024);
     this.server = serverBuilder.build();
     this.recoverThreads = new Thread[shardNum];
+    this.recoveryEnabled = Boolean.parseBoolean(
+        propertyOrEnv("rubble.recovery.enabled", "RUBBLE_RECOVERY_ENABLED", "true"));
     for (int i = 0; i < shardNum; i++) {
       headNode[i] = props.getProperty("head"+i);
       tailNode[i] = props.getProperty("tail"+i);
@@ -162,11 +165,13 @@ public class Replicator {
       this.headStub[i] = RubbleKvStoreServiceGrpc.newStub(this.headChannel[i]);
       this.tailStub[i] = RubbleKvStoreServiceGrpc.newStub(this.tailChannel[i]);
 
-      // We only support tail recovery right now
-      // TODO: support head and middle failures
-      this.recoverThreads[i] = new Thread(new RecoverThread(i, tailNode[i]));
-      this.recoverThreads[i].setName("rubble-recover-" + i);
-      this.recoverThreads[i].setDaemon(true);
+      if (recoveryEnabled) {
+        // We only support tail recovery right now
+        // TODO: support head and middle failures
+        this.recoverThreads[i] = new Thread(new RecoverThread(i, tailNode[i]));
+        this.recoverThreads[i].setName("rubble-recover-" + i);
+        this.recoverThreads[i].setDaemon(true);
+      }
     }
   }
 
@@ -174,8 +179,12 @@ public class Replicator {
     server.start();
     LOGGER.info("Server started, listening on " + port);
 
-    for (int i = 0; i < shardNum; i++) {
-      recoverThreads[i].start();
+    if (recoveryEnabled) {
+      for (int i = 0; i < shardNum; i++) {
+        recoverThreads[i].start();
+      }
+    } else {
+      LOGGER.info("RubbleDB recovery monitor disabled");
     }
 
     Runtime.getRuntime().addShutdownHook(new Thread() {

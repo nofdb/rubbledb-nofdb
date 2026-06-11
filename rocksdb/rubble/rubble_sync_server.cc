@@ -841,6 +841,11 @@ bool RubbleKvServiceImpl::IsTermination(Op* op) {
 Status RubbleKvServiceImpl::Recover(ServerContext* context, const RecoverRequest* request, Empty* reply) {
   if (request->remove_tail()) {
     if (db_options_->is_primary) {
+      if (db_options_->remote_sst_dirs.empty()) {
+        std::cout << "[Recover] remove tail ignored: remote_sst_dirs already empty\n";
+        return Status::OK;
+      }
+
       // 1. Update SST bitmap
       db_options_->sst_bit_map->RemoveTail(db_options_->rf);
 
@@ -850,6 +855,10 @@ Status RubbleKvServiceImpl::Recover(ServerContext* context, const RecoverRequest
       std::cout << "[Recover] remove " << tail_dir << " from remote_sst_dirs\n";
     } else {
       // 1. Mark self as the new tail
+      if (remove_tail_) {
+        std::cout << "[Recover] remove tail ignored: already marked as new tail\n";
+        return Status::OK;
+      }
       remove_tail_ = true;
     }
   } else {
