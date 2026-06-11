@@ -300,12 +300,14 @@ rocksdb::DB* GetDBInstance(const string& db_path, const string& sst_dir,
 
    std::cout << "write_buffer_size: " << cf_options.write_buffer_size << '\n';
    std::cout << "target_file_size_base: " << cf_options.target_file_size_base << '\n';
+   auto statistics = rocksdb::CreateDBStatistics();
+   db_options.statistics = statistics;
    rocksdb::Options options(db_options, cf_options);
 
    
    // options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(table_options));
 
-   options.statistics = rocksdb::CreateDBStatistics();
+   options.statistics = statistics;
    // options.statistics->getTickerCount(rocksdb::NUMBER_BLOCK_COMPRESSED);
    // rocksdb::HistogramData hist;
    // options.statistics->histogramData(rocksdb::FLUSH_TIME, &hist);
