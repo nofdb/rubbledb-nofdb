@@ -4,13 +4,22 @@ set -x
 
 mount_remote_disk() {
     local remote_nid=$1
-    local nvme_id=$2
+    local nvme_ref=$2
 
     local local_nid=$( get_nid )
     local pid=$( nid_to_pid $local_nid $remote_nid )
     local mount_point=/mnt/remote-sst/node-${remote_nid}
-    mkdir -p $mount_point
-    mount /dev/nvme${nvme_id}n1p${pid} $mount_point
+    local remote_dev
+
+    if [[ "$nvme_ref" == /dev/* ]]; then
+        remote_dev=$( device_partition "$nvme_ref" "$pid" )
+    else
+        remote_dev=/dev/nvme${nvme_ref}n1p${pid}
+    fi
+
+    mkdir -p "$mount_point"
+    umount "$mount_point" >/dev/null 2>&1 || true
+    mount "$remote_dev" "$mount_point"
 }
 
 setup_as_target() {
@@ -72,8 +81,11 @@ setup_as_host() {
     local subsys='subsystem'$nid
 
     modprobe nvme-rdma
+    umount /mnt/remote-sst/node-${nid} >/dev/null 2>&1 || true
     nvme disconnect -n $subsys >/dev/null 2>&1 || true
     local before=`nvme list`
+    local before_names
+    before_names="$(lsblk -dn -o NAME | grep -E '^nvme[0-9]+n1$' || true)"
 
     nvme discover -t rdma -a $target_ip -s 4420
     nvme connect -t rdma -n $subsys -a $target_ip -s 4420
@@ -82,7 +94,29 @@ setup_as_host() {
         sleep 1
     done
 
-    mount_remote_disk $nid $nvme_id
+    local remote_disk=""
+    local deadline=$(( SECONDS + 30 ))
+    while [ -z "$remote_disk" ]; do
+        while read -r name; do
+            [ -n "$name" ] || continue
+            if ! grep -qx "$name" <<< "$before_names"; then
+                remote_disk="/dev/$name"
+                break
+            fi
+        done < <(lsblk -dn -o NAME | grep -E '^nvme[0-9]+n1$' || true)
+
+        if [ -n "$remote_disk" ]; then
+            break
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "Timed out waiting for remote NVMe namespace from ${target_ip}" >&2
+            lsblk >&2 || true
+            exit 1
+        fi
+        sleep 1
+    done
+
+    mount_remote_disk $nid "$remote_disk"
 
     lsblk
 }
