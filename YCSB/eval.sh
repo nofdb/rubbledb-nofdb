@@ -393,13 +393,10 @@ echo "" > ycsb.out
 if [ $phase != load ]; then
     relax_cpu
 
-    bash load.sh $workload localhost:$replicator_port $shard_num $sleep_ms 120000 $client_num > ycsb.out 2>&1
+    RUBBLE_YCSB_SKIP_TERMINATION=1 \
+        bash load.sh $workload localhost:$replicator_port $shard_num $sleep_ms 120000 $client_num > ycsb.out 2>&1
 
     wait_pending_jobs
-
-    massacre
-    launch_existing_nodes
-    start_replicator
 
     set_cgroups
 fi
