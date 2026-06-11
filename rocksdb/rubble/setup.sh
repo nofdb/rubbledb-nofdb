@@ -67,6 +67,25 @@ sync_dir_to_remote() {
     return 1
 }
 
+ssh_root_retry() {
+    local ip=$1
+    shift
+    local cmd="$*"
+    local attempts="${RUBBLE_SETUP_RETRY_ATTEMPTS:-5}"
+    local attempt
+
+    for (( attempt=1; attempt<=attempts; attempt++ )); do
+        if ssh $ssh_arg root@$ip "$cmd"; then
+            return 0
+        fi
+
+        echo "ssh failed for ${ip} (attempt ${attempt}/${attempts})" >&2
+        sleep "$(( attempt * 2 ))"
+    done
+
+    return 1
+}
+
 # Step 1: configure SSH keys on each node
 log=">> key_setup.log 2>&1"
 if [ "${start_from_step}" -le 1 ]; then
@@ -84,7 +103,10 @@ log=">> ycsb_build.log 2>&1"
 ycsb_node=$1
 shift 1
 if [ "${start_from_step}" -le 2 ]; then
-    ssh $ssh_arg root@$ycsb_node "sudo apt update ${log}; yes | sudo apt install maven python3-pip ${log}; sudo pip3 install matplotlib ${log}"
+    if ! ssh_root_retry "$ycsb_node" "sudo apt update ${log}; yes | sudo apt install maven python3-pip ${log}; sudo pip3 install matplotlib ${log}"; then
+        echo "Failed to prepare YCSB dependencies on ${ycsb_node}" >&2
+        exit 1
+    fi
     if [ "${skip_source_sync}" -eq 0 ]; then
         if ! sync_dir_to_remote "${RUBBLE_REPO_ROOT}/YCSB" "$ycsb_node" "/root/YCSB"; then
             echo "Failed to sync YCSB source to ${ycsb_node}" >&2
@@ -96,7 +118,10 @@ if [ "${start_from_step}" -le 2 ]; then
             exit 1
         fi
     fi
-    ssh $ssh_arg root@$ycsb_node "cd /root/YCSB; nohup bash build.sh ${log} &"
+    if ! ssh_root_retry "$ycsb_node" "cd /root/YCSB; nohup bash build.sh ${log} &"; then
+        echo "Failed to start YCSB build on ${ycsb_node}" >&2
+        exit 1
+    fi
 fi
 
 # Step 3: set up Rubble from IP-2 to IP-3
@@ -152,7 +177,7 @@ if [ "${start_from_step}" -le 3 ]; then
                 exit 1
             fi
         fi
-        ssh $ssh_arg root@$ip "cp ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble/helper.sh /root/helper.sh; cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} RUBBLE_ROCKSDB_SOURCE=${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb bash setup-rubble.sh ${shard_num} ${rf} ${log}; setup_rc=\$?; umount /mnt/data >/dev/null 2>&1 || true; exit \$setup_rc" &
+        ssh_root_retry "$ip" "cp ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble/helper.sh /root/helper.sh; cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} RUBBLE_ROCKSDB_SOURCE=${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb bash setup-rubble.sh ${shard_num} ${rf} ${log}; setup_rc=\$?; umount /mnt/data >/dev/null 2>&1 || true; exit \$setup_rc" &
         setup_pids+=( "$!" )
     done
     setup_rc=0
@@ -209,13 +234,21 @@ fi
 # Step 4c: each node nvme-connects to its successor
 log=">> nvmeof.log 2>&1"
 if [ "${start_from_step}" -le 4 ]; then
+    nvmeof_target_pids=()
     for (( i=0; i<rf; i++ )); do
         ip=${rubble_node_hosts[$i]}
         local_ip=$(rubble_node_internal_ip "$i")
         env_cmd=$(remote_rubble_env "$local_ip")
-        ssh $ssh_arg root@$ip "cp ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble/helper.sh /root/helper.sh; cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} bash setup-nvmeof.sh target ${is_mlnx} ${rf} ${log}" &
+        ssh_root_retry "$ip" "cp ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble/helper.sh /root/helper.sh; cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} bash setup-nvmeof.sh target ${is_mlnx} ${rf} ${log}" &
+        nvmeof_target_pids+=( "$!" )
     done
-    wait
+    nvmeof_target_rc=0
+    for nvmeof_target_pid in "${nvmeof_target_pids[@]}"; do
+        wait "$nvmeof_target_pid" || nvmeof_target_rc=1
+    done
+    if [ "$nvmeof_target_rc" -ne 0 ]; then
+        exit "$nvmeof_target_rc"
+    fi
 fi
 
 if [ "${start_from_step}" -le 4 ]; then
@@ -230,7 +263,10 @@ if [ "${start_from_step}" -le 4 ]; then
                 local_ip=$(rubble_node_internal_ip "$i")
                 next_ip=$(rubble_node_internal_ip "$j")
                 env_cmd=$(remote_rubble_env "$local_ip")
-                ssh $ssh_arg root@$ip "cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} bash setup-nvmeof.sh host ${next_ip} ${nvme_id} ${log}"
+                if ! ssh_root_retry "$ip" "cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} bash setup-nvmeof.sh host ${next_ip} ${nvme_id} ${log}"; then
+                    echo "Failed to set up NVMe-oF host ${ip} -> ${next_ip}" >&2
+                    exit 1
+                fi
                 nvme_id=$(( nvme_id + 1 ))
             fi
         done
