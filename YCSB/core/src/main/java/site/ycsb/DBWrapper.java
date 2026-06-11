@@ -95,6 +95,7 @@ public class DBWrapper extends DB {
   private int[][] scanRecordCnts;
   private int[] readBatchSize;
   private boolean needReInit;
+  private boolean skipTermination;
   private CoreWorkload workload;
   // [Rubble]
 
@@ -283,6 +284,8 @@ public class DBWrapper extends DB {
     readKeys  = new String[shardNum][DB.BATCHSIZE];
     scanRecordCnts = new int[shardNum][DB.BATCHSIZE];
     readBatchSize = new int[shardNum];
+    skipTermination = Boolean.parseBoolean(
+        getProperties().getProperty("rubble.skiptermination", "false"));
     // [Rubble]
   }
 
@@ -352,7 +355,7 @@ public class DBWrapper extends DB {
       readBatchSize[shardIdx] = 0;
     }
     opssent.accumulate(batchSize);
-    if (opssent.intValue() == opcount) {
+    if (!skipTermination && opssent.intValue() == opcount) {
       for (int i = 0; i < shardNum; i++) {
         builder.setId(-1);
         builder.setShardIdx(i);

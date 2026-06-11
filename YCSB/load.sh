@@ -11,4 +11,7 @@ fi
 if [ -n "${RUBBLE_YCSB_OPERATION_COUNT:-}" ]; then
     extra_props+=("-p" "operationcount=${RUBBLE_YCSB_OPERATION_COUNT}")
 fi
+if [ "${RUBBLE_YCSB_SKIP_TERMINATION:-0}" = "1" ]; then
+    extra_props+=("-p" "rubble.skiptermination=true")
+fi
 ./bin/ycsb.sh load rocksdb -s -P workloads/workload$1 -p rocksdb.dir=null -p replicator=$2 -p shard=$3 -p status.interval=$4 -p target=$5 "${extra_props[@]}" -threads $6
