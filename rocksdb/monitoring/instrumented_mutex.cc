@@ -4,6 +4,9 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #include "monitoring/instrumented_mutex.h"
+
+#include <cstdint>
+
 #include "monitoring/perf_context_imp.h"
 #include "monitoring/thread_status_util.h"
 #include "test_util/sync_point.h"
@@ -12,6 +15,12 @@ namespace ROCKSDB_NAMESPACE {
 namespace {
 #ifndef NPERF_CONTEXT
 Statistics* stats_for_report(Env* env, Statistics* stats) {
+  // RubbleDB can leave secondary DB mutexes with a stale low-address stats
+  // pointer after applying remote version edits. Treat it as no statistics so
+  // mutex instrumentation never takes down the data path.
+  if (reinterpret_cast<uintptr_t>(stats) < 4096) {
+    return nullptr;
+  }
   if (env != nullptr && stats != nullptr &&
       stats->get_stats_level() > kExceptTimeForMutex) {
     return stats;
