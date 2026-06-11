@@ -280,10 +280,14 @@ setup_rocksdb() {
     wait
 
     cd /
+    sync
     for pid in $(seq 1 "$rf")
     do
         local dev=$( device_partition "$nvme_dev" "$pid" )
         umount "$dev" || true
+        if [ "$pid" -gt 1 ]; then
+            fsck.ext4 -y "$dev" || true
+        fi
     done
 
     lsblk

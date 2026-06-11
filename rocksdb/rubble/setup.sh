@@ -146,12 +146,13 @@ rubble_node_internal_ip() {
 
 remote_rubble_env() {
     local local_ip=$1
-    printf 'RUBBLE_DATA_DEVICE=%q RUBBLE_APPROVED_DATA_DEVICE=%q RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_LOCAL_IP=%q RUBBLE_SST_PARTITION_BUDGET_GIB=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q ' \
+    printf 'RUBBLE_DATA_DEVICE=%q RUBBLE_APPROVED_DATA_DEVICE=%q RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_SHARD_NUM=%q RUBBLE_LOCAL_IP=%q RUBBLE_SST_PARTITION_BUDGET_GIB=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q ' \
         "${RUBBLE_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-/dev/nvme1n1}}" \
         "${RUBBLE_APPROVED_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-/dev/nvme1n1}}" \
         "$RUBBLE_CLIENT_IP" \
         "$RUBBLE_NODE_IPS" \
         "$RUBBLE_RF" \
+        "${RUBBLE_SHARD_NUM:-$shard_num}" \
         "$local_ip" \
         "${RUBBLE_SST_PARTITION_BUDGET_GIB:-400}" \
         "${RUBBLE_TARGET_FILE_SIZE_BASE:-67108864}" \
@@ -239,7 +240,7 @@ if [ "${start_from_step}" -le 4 ]; then
         ip=${rubble_node_hosts[$i]}
         local_ip=$(rubble_node_internal_ip "$i")
         env_cmd=$(remote_rubble_env "$local_ip")
-        ssh_root_retry "$ip" "cp ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble/helper.sh /root/helper.sh; cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} bash setup-nvmeof.sh target ${is_mlnx} ${rf} ${log}" &
+        ssh_root_retry "$ip" "cp ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble/helper.sh /root/helper.sh; cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} bash setup-nvmeof.sh target ${is_mlnx} ${rf} ${shard_num} ${log}" &
         nvmeof_target_pids+=( "$!" )
     done
     nvmeof_target_rc=0
@@ -263,7 +264,7 @@ if [ "${start_from_step}" -le 4 ]; then
                 local_ip=$(rubble_node_internal_ip "$i")
                 next_ip=$(rubble_node_internal_ip "$j")
                 env_cmd=$(remote_rubble_env "$local_ip")
-                if ! ssh_root_retry "$ip" "cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} bash setup-nvmeof.sh host ${next_ip} ${nvme_id} ${log}"; then
+                if ! ssh_root_retry "$ip" "cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} bash setup-nvmeof.sh host ${next_ip} ${nvme_id} ${rf} ${shard_num} ${log}"; then
                     echo "Failed to set up NVMe-oF host ${ip} -> ${next_ip}" >&2
                     exit 1
                 fi
