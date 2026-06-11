@@ -20,7 +20,10 @@ mount_remote_disk() {
 
     mkdir -p "$mount_point"
     umount "$mount_point" >/dev/null 2>&1 || true
-    mount "$remote_dev" "$mount_point"
+    if ! mount "$remote_dev" "$mount_point"; then
+        fsck.ext4 -y "$remote_dev" || true
+        mount "$remote_dev" "$mount_point"
+    fi
     findmnt -rn "$mount_point" >/dev/null
 }
 
