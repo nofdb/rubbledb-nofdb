@@ -20,7 +20,7 @@ mount_remote_disk() {
 
     mkdir -p "$mount_point"
     umount "$mount_point" >/dev/null 2>&1 || true
-    mount -o ro,noload "$remote_dev" "$mount_point"
+    mount "$remote_dev" "$mount_point"
     findmnt -rn "$mount_point" >/dev/null
 }
 
