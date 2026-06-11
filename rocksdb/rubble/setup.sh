@@ -50,9 +50,21 @@ sync_dir_to_remote() {
     local src=$1
     local ip=$2
     local dst=$3
+    local attempts="${RUBBLE_SETUP_RETRY_ATTEMPTS:-5}"
+    local attempt
 
-    ssh $ssh_arg root@$ip "rm -rf ${dst}; mkdir -p ${dst}"
-    COPYFILE_DISABLE=1 tar --format ustar -C "$src" -cf - . | ssh $ssh_arg root@$ip "cd ${dst}; tar -xf -"
+    for (( attempt=1; attempt<=attempts; attempt++ )); do
+        if ssh $ssh_arg root@$ip "rm -rf ${dst}; mkdir -p ${dst}" &&
+           COPYFILE_DISABLE=1 tar --format ustar -C "$src" -cf - . |
+             ssh $ssh_arg root@$ip "cd ${dst}; tar -xf -"; then
+            return 0
+        fi
+
+        echo "sync_dir_to_remote failed for ${ip}:${dst} (attempt ${attempt}/${attempts})" >&2
+        sleep "$(( attempt * 2 ))"
+    done
+
+    return 1
 }
 
 # Step 1: configure SSH keys on each node
@@ -74,9 +86,15 @@ shift 1
 if [ "${start_from_step}" -le 2 ]; then
     ssh $ssh_arg root@$ycsb_node "sudo apt update ${log}; yes | sudo apt install maven python3-pip ${log}; sudo pip3 install matplotlib ${log}"
     if [ "${skip_source_sync}" -eq 0 ]; then
-        sync_dir_to_remote "${RUBBLE_REPO_ROOT}/YCSB" "$ycsb_node" "/root/YCSB"
+        if ! sync_dir_to_remote "${RUBBLE_REPO_ROOT}/YCSB" "$ycsb_node" "/root/YCSB"; then
+            echo "Failed to sync YCSB source to ${ycsb_node}" >&2
+            exit 1
+        fi
     else
-        ssh $ssh_arg root@$ycsb_node "test -d ${RUBBLE_REMOTE_SOURCE_ROOT}/YCSB; rm -rf /root/YCSB; cp -a ${RUBBLE_REMOTE_SOURCE_ROOT}/YCSB /root/YCSB"
+        if ! ssh $ssh_arg root@$ycsb_node "test -d ${RUBBLE_REMOTE_SOURCE_ROOT}/YCSB; rm -rf /root/YCSB; cp -a ${RUBBLE_REMOTE_SOURCE_ROOT}/YCSB /root/YCSB"; then
+            echo "Missing remote YCSB source on ${ycsb_node}: ${RUBBLE_REMOTE_SOURCE_ROOT}/YCSB" >&2
+            exit 1
+        fi
     fi
     ssh $ssh_arg root@$ycsb_node "cd /root/YCSB; nohup bash build.sh ${log} &"
 fi
@@ -124,9 +142,15 @@ if [ "${start_from_step}" -le 3 ]; then
         local_ip=$(rubble_node_internal_ip "$i")
         env_cmd=$(remote_rubble_env "$local_ip")
         if [ "${skip_source_sync}" -eq 0 ]; then
-            sync_dir_to_remote "${RUBBLE_REPO_ROOT}/rocksdb" "$ip" "${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb"
+            if ! sync_dir_to_remote "${RUBBLE_REPO_ROOT}/rocksdb" "$ip" "${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb"; then
+                echo "Failed to sync RubbleDB source to ${ip}" >&2
+                exit 1
+            fi
         else
-            ssh $ssh_arg root@$ip "test -d ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble"
+            if ! ssh $ssh_arg root@$ip "test -d ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble"; then
+                echo "Missing remote RubbleDB source on ${ip}: ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble" >&2
+                exit 1
+            fi
         fi
         ssh $ssh_arg root@$ip "cp ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble/helper.sh /root/helper.sh; cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} RUBBLE_ROCKSDB_SOURCE=${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb bash setup-rubble.sh ${shard_num} ${rf} ${log}; setup_rc=\$?; umount /mnt/data >/dev/null 2>&1 || true; exit \$setup_rc" &
         setup_pids+=( "$!" )
