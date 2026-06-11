@@ -45,8 +45,9 @@ mount_target_data_disk() {
     for (( nid=1; nid<=rf; nid++ )); do
         if [ "$nid" -ne "$self" ]; then
             local sst_part=$( device_partition "$RUBBLE_DATA_DEVICE" "$pid" )
+            mkdir -p /mnt/sst/node-${nid}
             ensure_unmounted /mnt/sst/node-${nid}
-            umount "$sst_part" >/dev/null 2>&1 || true
+            mount -o ro,noload "$sst_part" /mnt/sst/node-${nid}
             pid=$(( pid + 1 ))
         fi
     done
