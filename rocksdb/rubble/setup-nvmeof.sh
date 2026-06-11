@@ -22,6 +22,36 @@ mount_remote_disk() {
     mount "$remote_dev" "$mount_point"
 }
 
+ensure_unmounted() {
+    local target=$1
+
+    if findmnt -rn --target "$target" >/dev/null 2>&1; then
+        umount "$target" >/dev/null 2>&1 || umount -l "$target" >/dev/null 2>&1 || true
+    fi
+}
+
+mount_target_data_disk() {
+    local rf=$1
+    local self=$( get_nid )
+    local data_part=$( device_partition "$RUBBLE_DATA_DEVICE" 1 )
+    local pid=2
+
+    mkdir -p /mnt/data /mnt/sst
+    if [ "$(findmnt -rn --target /mnt/data -o SOURCE 2>/dev/null || true)" != "$data_part" ]; then
+        ensure_unmounted /mnt/data
+        mount "$data_part" /mnt/data
+    fi
+
+    for (( nid=1; nid<=rf; nid++ )); do
+        if [ "$nid" -ne "$self" ]; then
+            local sst_part=$( device_partition "$RUBBLE_DATA_DEVICE" "$pid" )
+            ensure_unmounted /mnt/sst/node-${nid}
+            umount "$sst_part" >/dev/null 2>&1 || true
+            pid=$(( pid + 1 ))
+        fi
+    done
+}
+
 setup_as_target() {
     local offload=$1
     local rf=$2
@@ -71,7 +101,7 @@ setup_as_target() {
 
     ln -s /sys/kernel/config/nvmet/subsystems/${subsys}/ /sys/kernel/config/nvmet/ports/1/subsystems/${subsys}
 
-    mount_local_disk $rf "-o ro,noload"
+    mount_target_data_disk "$rf"
 }
 
 setup_as_host() {

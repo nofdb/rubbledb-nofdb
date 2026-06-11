@@ -259,6 +259,7 @@ setup_rocksdb() {
     done
     wait
 
+    cd /
     for pid in $(seq 1 "$rf")
     do
         local dev=$( device_partition "$nvme_dev" "$pid" )
