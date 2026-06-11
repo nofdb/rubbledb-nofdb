@@ -1,6 +1,7 @@
 #!/bin/bash
 
 set -x
+set -e
 
 mount_remote_disk() {
     local remote_nid=$1
@@ -19,7 +20,8 @@ mount_remote_disk() {
 
     mkdir -p "$mount_point"
     umount "$mount_point" >/dev/null 2>&1 || true
-    mount "$remote_dev" "$mount_point"
+    mount -o ro,noload "$remote_dev" "$mount_point"
+    findmnt -rn "$mount_point" >/dev/null
 }
 
 ensure_unmounted() {
