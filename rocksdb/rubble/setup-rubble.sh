@@ -28,14 +28,33 @@ install_dependencies() {
     pip3 install matplotlib
 }
 
+cleanup_stale_rubble_processes() {
+    pkill -f '[s]erver_start_monitor.sh' || true
+    pkill -f '[s]erver_kill_monitor.sh' || true
+    killall db_node dstat iostat perf top nethogs 2>/dev/null || true
+}
+
+unmount_mountpoint() {
+    local mountpoint=$1
+
+    umount "$mountpoint" 2>/dev/null && return 0
+    if command -v fuser >/dev/null 2>&1; then
+        fuser -km "$mountpoint" >/dev/null 2>&1 || true
+        sleep 1
+        umount "$mountpoint" 2>/dev/null && return 0
+    fi
+
+    umount -l "$mountpoint"
+}
+
 unmount_data_device_tree() {
     local dev=$1
     local mountpoint
     while read -r mountpoint; do
         if [[ -n "$mountpoint" ]]; then
-            umount "$mountpoint"
+            unmount_mountpoint "$mountpoint"
         fi
-    done < <(lsblk -nr -o MOUNTPOINT "$dev" | awk 'NF')
+    done < <(lsblk -nr -o MOUNTPOINT "$dev" | awk 'NF' | sort -r)
 }
 
 # After this function, the disk will look like:
@@ -70,6 +89,7 @@ partition_disk() {
         exit 1
     fi
 
+    cleanup_stale_rubble_processes
     unmount_data_device_tree "$nvme_dev"
     wipefs -a "$nvme_dev"
 
