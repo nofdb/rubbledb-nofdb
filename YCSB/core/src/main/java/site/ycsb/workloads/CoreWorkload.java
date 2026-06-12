@@ -676,9 +676,6 @@ public class CoreWorkload extends Workload {
       return false;
     }
 
-    // MODIFIED
-    int prevOpsDone = ((DBWrapper)db).getOpsDone();
-
     switch (operation) {
     case "READ":
       doTransactionRead(db);
@@ -695,9 +692,6 @@ public class CoreWorkload extends Workload {
     default:
       doTransactionReadModifyWrite(db);
     }
-
-    // MODIFIED
-    ((DBWrapper)db).awaitOpsDone(prevOpsDone + 1);
 
     return true;
   }
@@ -803,19 +797,10 @@ public class CoreWorkload extends Workload {
     long ist = measurements.getIntendedStartTimeNs();
     long st = System.nanoTime();
 
-    // // [Rubble] it adds 2 to opsdone, so decrease 1 here
-    // ((DBWrapper)db).decreaseOpsDone();
-    // // [Rubble]
-
-    // MODIFIED
-    int prevOpsDone = ((DBWrapper)db).getOpsDone();
-
     db.read(table, keyname, fields, cells);
 
-    // MODIFIED
-    ((DBWrapper)db).awaitOpsDone(prevOpsDone + 1);
-
-    // MODIFIED
+    // [Rubble] read-modify-write sends read and update requests, but YCSB
+    // counts them as one logical operation.
     ((DBWrapper)db).decreaseOpsDone();
 
     db.update(table, keyname, values);

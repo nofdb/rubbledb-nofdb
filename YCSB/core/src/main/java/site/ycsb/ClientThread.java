@@ -107,9 +107,6 @@ public class ClientThread implements Runnable {
     int      valueByte = Integer.parseInt(request[3]);
     String   operation = request[5];
 
-    // MODIFIED
-    int prevOpsDone = ((DBWrapper)db).getOpsDone();
-
     if (operation.equals("set") || !dotransactions) {
       byte[] bytes = new byte[valueByte];
       rand.nextBytes(bytes);
@@ -120,9 +117,6 @@ public class ClientThread implements Runnable {
     } else {
       System.out.println("Unsupported! " + operation);
     }
-
-    // MODIFIED
-    ((DBWrapper)db).awaitOpsDone(prevOpsDone + 1);
   }
   // [Rubble]
 
@@ -211,15 +205,9 @@ public class ClientThread implements Runnable {
         long startTimeNanos = System.nanoTime();
 
         while (((opcount == 0) || (opsdone < opcount)) && !workload.isStopRequested()) {
-          // MODIFIED
-          int prevOpsDone = ((DBWrapper)db).getOpsDone();
-
           if (!workload.doInsert(db, workloadstate)) {
             break;
           }
-
-          // MODIFIED
-          ((DBWrapper)db).awaitOpsDone(prevOpsDone + 1);
 
           opsdone++;
 
@@ -240,7 +228,7 @@ public class ClientThread implements Runnable {
 
     try {
       measurements.setIntendedStartTimeNs(0);
-      ((DBWrapper)db).awaitOpsDone(opcount);
+      ((DBWrapper)db).awaitOpsDone(opsdone);
       db.cleanup();
     } catch (DBException e) {
       e.printStackTrace();

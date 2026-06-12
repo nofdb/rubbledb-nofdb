@@ -29,6 +29,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAccumulator;
 import java.nio.ByteBuffer;
 import java.nio.file.*;
@@ -41,7 +42,6 @@ import io.grpc.stub.StreamObserver;
 import site.ycsb.RubbleKvStoreServiceGrpc.RubbleKvStoreServiceStub;
 
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.LockSupport;
 import java.sql.Timestamp;
 
 /**
@@ -64,6 +64,8 @@ public class DBWrapper extends DB {
   private static final AtomicBoolean LOG_REPORT_CONFIG = new AtomicBoolean(false);
   private static final AtomicBoolean LOG_RUBBLE_CONFIG = new AtomicBoolean(false);
   private static final long DEFAULT_RUBBLE_REPLY_TIMEOUT_MS = 120000L;
+  private static final long DEFAULT_RUBBLE_CHANNEL_SHUTDOWN_TIMEOUT_MS = 200L;
+  private static final long DEFAULT_RUBBLE_CHANNEL_SHUTDOWN_NOW_TIMEOUT_MS = 1000L;
 
   private final String scopeStringCleanup;
   private final String scopeStringDelete;
@@ -80,8 +82,9 @@ public class DBWrapper extends DB {
   private boolean terminationSent = false;
   private StreamObserver<Op>[][] requestObserver;
   private int[][] opsSentByStream;
-  private final LongAccumulator opsdone = new LongAccumulator(Long::sum, 0L);
-  private final LongAccumulator opssent = new LongAccumulator(Long::sum, 0L);
+  private final Object opsDoneMonitor = new Object();
+  private final AtomicLong opsdone = new AtomicLong(0L);
+  private final AtomicLong opssent = new AtomicLong(0L);
   private static final LongAccumulator BATCH_ID = new LongAccumulator(Long::sum, 0L);
   private static final long INVALID_KEYNUM = -1;
   private int opcount;
@@ -101,7 +104,9 @@ public class DBWrapper extends DB {
   private int[] readBatchSize;
   private boolean needReInit;
   private long replyTimeoutNanos;
+  private long channelShutdownTimeoutMs;
   private volatile RuntimeException asyncFailure;
+  private volatile boolean channelClosing = false;
   private CoreWorkload workload;
   // [Rubble]
 
@@ -121,13 +126,13 @@ public class DBWrapper extends DB {
 
   // [Rubble]
   public int getOpsDone() {
-    return opsdone.intValue();
+    return (int) opsdone.get();
   }
 
   // For read-modify-write ops
   public void decreaseOpsDone() {
-    opsdone.accumulate(-1);
-    opssent.accumulate(-1);
+    opsdone.addAndGet(-1);
+    opssent.addAndGet(-1);
   }
 
   public void setClientIdx(int clientidx) {
@@ -145,16 +150,46 @@ public class DBWrapper extends DB {
   public void awaitOpsDone(int expectedOpsDone) {
     long startNanos = System.nanoTime();
     long deadline = startNanos + replyTimeoutNanos;
-    while (getOpsDone() < expectedOpsDone) {
-      checkAsyncFailure();
-      if (replyTimeoutNanos > 0 && System.nanoTime() >= deadline) {
-        throw new RuntimeException("Timed out waiting for RubbleDB replies: client=" + clientIdx
-            + " expectedOpsDone=" + expectedOpsDone
-            + " actualOpsDone=" + getOpsDone()
-            + " opsSent=" + opssent.intValue()
-            + " timeoutMs=" + TimeUnit.NANOSECONDS.toMillis(replyTimeoutNanos));
+
+    synchronized (opsDoneMonitor) {
+      while (opsdone.get() < expectedOpsDone) {
+        checkAsyncFailure();
+
+        long waitNanos = 0;
+        if (replyTimeoutNanos > 0) {
+          waitNanos = deadline - System.nanoTime();
+          if (waitNanos <= 0) {
+            throw new RuntimeException("Timed out waiting for RubbleDB replies: client=" + clientIdx
+                + " expectedOpsDone=" + expectedOpsDone
+                + " actualOpsDone=" + opsdone.get()
+                + " opsSent=" + opssent.get()
+                + " timeoutMs=" + TimeUnit.NANOSECONDS.toMillis(replyTimeoutNanos));
+          }
+        }
+
+        try {
+          if (replyTimeoutNanos > 0) {
+            TimeUnit.NANOSECONDS.timedWait(opsDoneMonitor, waitNanos);
+          } else {
+            opsDoneMonitor.wait();
+          }
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new RuntimeException("Interrupted while waiting for RubbleDB replies: client=" + clientIdx
+              + " expectedOpsDone=" + expectedOpsDone
+              + " actualOpsDone=" + opsdone.get()
+              + " opsSent=" + opssent.get(), e);
+        }
       }
-      LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+    }
+
+    checkAsyncFailure();
+  }
+
+  private void markOpsDone(int count) {
+    opsdone.addAndGet(count);
+    synchronized (opsDoneMonitor) {
+      opsDoneMonitor.notifyAll();
     }
   }
 
@@ -169,7 +204,7 @@ public class DBWrapper extends DB {
     String message = "RubbleDB async reply failure at " + context
         + " client=" + clientIdx
         + " opsDone=" + getOpsDone()
-        + " opsSent=" + opssent.intValue()
+        + " opsSent=" + opssent.get()
         + " opcount=" + opcount;
     RuntimeException failure = (t == null)
         ? new RuntimeException(message)
@@ -178,6 +213,18 @@ public class DBWrapper extends DB {
       asyncFailure = failure;
     }
     needReInit = true;
+    synchronized (opsDoneMonitor) {
+      opsDoneMonitor.notifyAll();
+    }
+  }
+
+  private boolean isExpectedChannelClose(Throwable t) {
+    if (!channelClosing || opsdone.get() < opssent.get()) {
+      return false;
+    }
+
+    io.grpc.Status.Code code = io.grpc.Status.fromThrowable(t).getCode();
+    return code == io.grpc.Status.Code.UNAVAILABLE || code == io.grpc.Status.Code.CANCELLED;
   }
 
   private static long rubbleLongProperty(Properties properties, String propertyName,
@@ -266,7 +313,7 @@ public class DBWrapper extends DB {
           }
         }
 
-        opsdone.accumulate(batchSize);
+        markOpsDone(batchSize);
 
         // The final reply may arrive while sendBatch() is still sending the
         // termination messages. Close the streams in cleanup() after the
@@ -275,6 +322,11 @@ public class DBWrapper extends DB {
 
       @Override
       public void onError(Throwable t) {
+        if (isExpectedChannelClose(t)) {
+          LOGGER.debug("Ignoring expected RubbleDB reply observer close during cleanup: shard={} client={} write={}",
+              shard, client, write);
+          return;
+        }
         System.out.println(logString("replyObserver.onError"));
         LOGGER.error("Encountered error in sendReply", t);
         recordAsyncFailure(logString("replyObserver.onError"), t);
@@ -282,7 +334,7 @@ public class DBWrapper extends DB {
 
       @Override
       public void onCompleted() {
-        if (opsdone.intValue() != opcount) {
+        if (opsdone.get() != opcount) {
           needReInit = true;
           recordAsyncFailure(logString("replyObserver.onCompletedBeforeOpcount"), null);
         }
@@ -324,8 +376,14 @@ public class DBWrapper extends DB {
         replyTimeoutMs = DEFAULT_RUBBLE_REPLY_TIMEOUT_MS;
       }
       replyTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(replyTimeoutMs);
+      channelShutdownTimeoutMs = rubbleLongProperty(getProperties(), "rubble.channel.shutdown.timeout.ms",
+          "RUBBLE_CHANNEL_SHUTDOWN_TIMEOUT_MS", DEFAULT_RUBBLE_CHANNEL_SHUTDOWN_TIMEOUT_MS);
+      if (channelShutdownTimeoutMs < 0) {
+        channelShutdownTimeoutMs = DEFAULT_RUBBLE_CHANNEL_SHUTDOWN_TIMEOUT_MS;
+      }
       if (LOG_RUBBLE_CONFIG.compareAndSet(false, true)) {
         System.err.println("DBWrapper: RubbleDB reply timeout ms is " + replyTimeoutMs);
+        System.err.println("DBWrapper: RubbleDB channel shutdown timeout ms is " + channelShutdownTimeoutMs);
       }
     }
 
@@ -363,12 +421,22 @@ public class DBWrapper extends DB {
 
       // [Rubble]
       try {
+        channelClosing = true;
         completeRequestObservers();
-        if (!channel.shutdown().awaitTermination(30, TimeUnit.SECONDS)) {
-          channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        if (channel != null) {
+          channel.shutdown();
+          if (!channel.awaitTermination(channelShutdownTimeoutMs, TimeUnit.MILLISECONDS)) {
+            channel.shutdownNow().awaitTermination(DEFAULT_RUBBLE_CHANNEL_SHUTDOWN_NOW_TIMEOUT_MS,
+                TimeUnit.MILLISECONDS);
+          }
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        if (channel != null) {
+          channel.shutdownNow();
         }
       } catch (Exception e) {
-        LOGGER.error("Failed to shutdown gRPC channle", e);
+        LOGGER.error("Failed to shutdown gRPC channel", e);
       }
       // [Rubble]
 
@@ -426,10 +494,14 @@ public class DBWrapper extends DB {
     } else {
       readBatchSize[shardIdx] = 0;
     }
-    opssent.accumulate(batchSize);
-    if (opssent.intValue() == opcount) {
+    opssent.addAndGet(batchSize);
+    if (opssent.get() == opcount) {
       sendTerminationMessages();
     }
+  }
+
+  private void waitForOperationReply(int expectedOpsDone) {
+    awaitOpsDone(expectedOpsDone);
   }
 
   private void sendTerminationMessages() {
@@ -504,6 +576,8 @@ public class DBWrapper extends DB {
     try (final TraceScope span = tracer.newScope(scopeStringRead)) {
       long ist = measurements.getIntendedStartTimeNs();
       long st = System.nanoTime();
+      int expectedOpsDone = getOpsDone() + 1;
+      Status res = Status.OK;
       // [Rubble]: send this op to replicator
       try {
         // int idx = (int)(Long.parseLong(key.substring(4)) % shardNum);
@@ -511,14 +585,13 @@ public class DBWrapper extends DB {
         readTypes[idx][readBatchSize[idx]] = OpType.GET;
         readKeys[idx][readBatchSize[idx]] = key;
         readBatchSize[idx]++;
-        if (readBatchSize[idx] == DB.BATCHSIZE) {
-          sendBatch(false, idx);
-        }
+        sendBatch(false, idx);
+        waitForOperationReply(expectedOpsDone);
       } catch (Exception e) { 
         e.printStackTrace();
+        res = Status.ERROR;
       }
       long en = System.nanoTime();
-      Status res = Status.OK;
       // measure("READ", res, ist, st, en);
       measurements.reportStatus("READ", res);
       return res;
@@ -542,6 +615,8 @@ public class DBWrapper extends DB {
     try (final TraceScope span = tracer.newScope(scopeStringScan)) {
       long ist = measurements.getIntendedStartTimeNs();
       long st = System.nanoTime();
+      int expectedOpsDone = getOpsDone() + 1;
+      Status res = Status.OK;
       // Status res = db.scan(table, startkey, recordcount, fields, result)
 
       // [Rubble]: send this op to replicator
@@ -552,15 +627,14 @@ public class DBWrapper extends DB {
         readKeys[idx][readBatchSize[idx]] = startkey;
         scanRecordCnts[idx][readBatchSize[idx]] = recordcount;
         readBatchSize[idx]++;
-        if (readBatchSize[idx] == DB.BATCHSIZE) {
-          sendBatch(false, idx);
-        }
+        sendBatch(false, idx);
+        waitForOperationReply(expectedOpsDone);
       } catch (Exception e) {
         e.printStackTrace();
+        res = Status.ERROR;
       }
       long en = System.nanoTime();
     //   measure("SCAN", res, ist, st, en);
-      Status res = Status.OK;
       measurements.reportStatus("SCAN", res);
       return res;
       // [Rubble]
@@ -598,6 +672,8 @@ public class DBWrapper extends DB {
     try (final TraceScope span = tracer.newScope(scopeStringUpdate)) {
       long ist = measurements.getIntendedStartTimeNs();
       long st = System.nanoTime();
+      int expectedOpsDone = getOpsDone() + 1;
+      Status res = Status.OK;
       // [Rubble]: send this op to replicator
       try {
         // int idx = (int)(Long.parseLong(key.substring(4)) % shardNum);
@@ -606,14 +682,13 @@ public class DBWrapper extends DB {
         writeKeys[idx][writeBatchSize[idx]] = key;
         writeVals[idx][writeBatchSize[idx]] = new String(serializeValues(values));
         writeBatchSize[idx]++;
-        if (writeBatchSize[idx] == DB.BATCHSIZE) {
-          sendBatch(true, idx);
-        }
+        sendBatch(true, idx);
+        waitForOperationReply(expectedOpsDone);
       } catch (Exception e) {
         e.printStackTrace();
+        res = Status.ERROR;
       }
       long en = System.nanoTime();
-      Status res = Status.OK;
       // measure("UPDATE", res, ist, st, en);
       measurements.reportStatus("UPDATE", res);
       return res;
@@ -645,6 +720,8 @@ public class DBWrapper extends DB {
     try (final TraceScope span = tracer.newScope(scopeStringInsert)) {
       long ist = measurements.getIntendedStartTimeNs();
       long st = System.nanoTime();
+      int expectedOpsDone = getOpsDone() + 1;
+      Status res = Status.OK;
 
       // [Rubble]: send this op to replicator
       try {
@@ -652,21 +729,20 @@ public class DBWrapper extends DB {
         int idx = Math.abs(key.hashCode()) % shardNum;
         writeTypes[idx][writeBatchSize[idx]] = OpType.PUT;
         writeKeys[idx][writeBatchSize[idx]] = key;
-        if (valueStr == "") {
+        if (valueStr.isEmpty()) {
           writeVals[idx][writeBatchSize[idx]] = new String(serializeValues(values));
         } else {
           writeVals[idx][writeBatchSize[idx]] = valueStr;
         }
         writeKeynums[idx][writeBatchSize[idx]] = keynum;
         writeBatchSize[idx]++;
-        if (writeBatchSize[idx] == DB.BATCHSIZE) {
-          sendBatch(true, idx);
-        }
+        sendBatch(true, idx);
+        waitForOperationReply(expectedOpsDone);
       } catch (Exception e) {
         e.printStackTrace();
+        res = Status.ERROR;
       }
       long en = System.nanoTime();
-      Status res = Status.OK;
       // measure("INSERT", res, ist, st, en);
       measurements.reportStatus("INSERT", res);
       return res;
