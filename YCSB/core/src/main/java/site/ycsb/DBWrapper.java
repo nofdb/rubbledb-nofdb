@@ -41,6 +41,7 @@ import io.grpc.stub.StreamObserver;
 import site.ycsb.RubbleKvStoreServiceGrpc.RubbleKvStoreServiceStub;
 
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import java.sql.Timestamp;
 
 /**
@@ -61,6 +62,8 @@ public class DBWrapper extends DB {
   private static final String LATENCY_TRACKED_ERRORS_PROPERTY = "latencytrackederrors";
 
   private static final AtomicBoolean LOG_REPORT_CONFIG = new AtomicBoolean(false);
+  private static final AtomicBoolean LOG_RUBBLE_CONFIG = new AtomicBoolean(false);
+  private static final long DEFAULT_RUBBLE_REPLY_TIMEOUT_MS = 120000L;
 
   private final String scopeStringCleanup;
   private final String scopeStringDelete;
@@ -74,7 +77,9 @@ public class DBWrapper extends DB {
   private int shardNum;
   private int clientIdx;
   private boolean onCompletedCalled = false;
+  private boolean terminationSent = false;
   private StreamObserver<Op>[][] requestObserver;
+  private int[][] opsSentByStream;
   private final LongAccumulator opsdone = new LongAccumulator(Long::sum, 0L);
   private final LongAccumulator opssent = new LongAccumulator(Long::sum, 0L);
   private static final LongAccumulator BATCH_ID = new LongAccumulator(Long::sum, 0L);
@@ -95,7 +100,8 @@ public class DBWrapper extends DB {
   private int[][] scanRecordCnts;
   private int[] readBatchSize;
   private boolean needReInit;
-  private boolean skipTermination;
+  private long replyTimeoutNanos;
+  private volatile RuntimeException asyncFailure;
   private CoreWorkload workload;
   // [Rubble]
 
@@ -134,6 +140,62 @@ public class DBWrapper extends DB {
 
   public void setWorkload(CoreWorkload w) {
     this.workload = w;
+  }
+
+  public void awaitOpsDone(int expectedOpsDone) {
+    long startNanos = System.nanoTime();
+    long deadline = startNanos + replyTimeoutNanos;
+    while (getOpsDone() < expectedOpsDone) {
+      checkAsyncFailure();
+      if (replyTimeoutNanos > 0 && System.nanoTime() >= deadline) {
+        throw new RuntimeException("Timed out waiting for RubbleDB replies: client=" + clientIdx
+            + " expectedOpsDone=" + expectedOpsDone
+            + " actualOpsDone=" + getOpsDone()
+            + " opsSent=" + opssent.intValue()
+            + " timeoutMs=" + TimeUnit.NANOSECONDS.toMillis(replyTimeoutNanos));
+      }
+      LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+    }
+  }
+
+  private void checkAsyncFailure() {
+    RuntimeException failure = asyncFailure;
+    if (failure != null) {
+      throw failure;
+    }
+  }
+
+  private void recordAsyncFailure(String context, Throwable t) {
+    String message = "RubbleDB async reply failure at " + context
+        + " client=" + clientIdx
+        + " opsDone=" + getOpsDone()
+        + " opsSent=" + opssent.intValue()
+        + " opcount=" + opcount;
+    RuntimeException failure = (t == null)
+        ? new RuntimeException(message)
+        : new RuntimeException(message, t);
+    if (asyncFailure == null) {
+      asyncFailure = failure;
+    }
+    needReInit = true;
+  }
+
+  private static long rubbleLongProperty(Properties properties, String propertyName,
+                                         String envName, long defaultValue) {
+    String value = properties.getProperty(propertyName);
+    if (value == null || value.trim().isEmpty()) {
+      value = System.getenv(envName);
+    }
+    if (value == null || value.trim().isEmpty()) {
+      return defaultValue;
+    }
+    try {
+      return Long.parseLong(value.trim());
+    } catch (NumberFormatException e) {
+      LOGGER.warn("Invalid RubbleDB long property {} / {}={}, using default {}",
+          propertyName, envName, value, defaultValue);
+      return defaultValue;
+    }
   }
   // [Rubble]
 
@@ -206,31 +268,23 @@ public class DBWrapper extends DB {
 
         opsdone.accumulate(batchSize);
 
-        if (!skipTermination && opsdone.intValue() == opcount) {
-          synchronized(requestObserver) {
-            if (!onCompletedCalled) {
-              for (int i = 0; i < shardNum; i++) {
-                for (int j = 0; j < 2; j++) {
-                  requestObserver[i][j].onCompleted();
-                }
-              }
-              onCompletedCalled = true;
-              System.out.println(logString("requestObserver.onCompleted"));
-            }
-          }
-        }
+        // The final reply may arrive while sendBatch() is still sending the
+        // termination messages. Close the streams in cleanup() after the
+        // client thread has observed all replies.
       }
 
       @Override
       public void onError(Throwable t) {
         System.out.println(logString("replyObserver.onError"));
         LOGGER.error("Encountered error in sendReply", t);
+        recordAsyncFailure(logString("replyObserver.onError"), t);
       }
 
       @Override
       public void onCompleted() {
         if (opsdone.intValue() != opcount) {
           needReInit = true;
+          recordAsyncFailure(logString("replyObserver.onCompletedBeforeOpcount"), null);
         }
         System.out.println(logString("replyObserver.onCompleted"));
         // LIMITER.release();
@@ -263,6 +317,16 @@ public class DBWrapper extends DB {
             this.reportLatencyForEachError + " and specific error codes to track" +
             " for latency are: " + this.latencyTrackedErrors.toString());
       }
+
+      long replyTimeoutMs = rubbleLongProperty(getProperties(), "rubble.reply.timeout.ms",
+          "RUBBLE_REPLY_TIMEOUT_MS", DEFAULT_RUBBLE_REPLY_TIMEOUT_MS);
+      if (replyTimeoutMs < 0) {
+        replyTimeoutMs = DEFAULT_RUBBLE_REPLY_TIMEOUT_MS;
+      }
+      replyTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(replyTimeoutMs);
+      if (LOG_RUBBLE_CONFIG.compareAndSet(false, true)) {
+        System.err.println("DBWrapper: RubbleDB reply timeout ms is " + replyTimeoutMs);
+      }
     }
 
     // [Rubble]
@@ -271,6 +335,7 @@ public class DBWrapper extends DB {
     needReInit = false;
     shardNum = Integer.parseInt(getProperties().getProperty("shard"));
     requestObserver = new StreamObserver[shardNum][2]; // one for write and one for read
+    opsSentByStream = new int[shardNum][2];
     for (int i = 0; i < shardNum; i++) {
       requestObserver[i][0] = asyncStub.doOp(buildReplyObserver(i, clientIdx, false));
       requestObserver[i][1] = asyncStub.doOp(buildReplyObserver(i, clientIdx, true));
@@ -284,8 +349,6 @@ public class DBWrapper extends DB {
     readKeys  = new String[shardNum][DB.BATCHSIZE];
     scanRecordCnts = new int[shardNum][DB.BATCHSIZE];
     readBatchSize = new int[shardNum];
-    skipTermination = Boolean.parseBoolean(
-        getProperties().getProperty("rubble.skiptermination", "false"));
     // [Rubble]
   }
 
@@ -300,8 +363,10 @@ public class DBWrapper extends DB {
 
       // [Rubble]
       try {
-        //LOGGER.info("shutdown the channel");
-        channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        completeRequestObservers();
+        if (!channel.shutdown().awaitTermination(30, TimeUnit.SECONDS)) {
+          channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
       } catch (Exception e) {
         LOGGER.error("Failed to shutdown gRPC channle", e);
       }
@@ -315,6 +380,7 @@ public class DBWrapper extends DB {
 
   // [Rubble]
   public void sendBatch(boolean isWrite, int shardIdx) throws Exception {
+    checkAsyncFailure();
     int isWriteInt = isWrite ? 1 : 0;
     int batchSize = isWrite ? writeBatchSize[shardIdx] : readBatchSize[shardIdx];
     assert(batchSize <= DB.BATCHSIZE);
@@ -348,22 +414,77 @@ public class DBWrapper extends DB {
       requestObserver[shardIdx][isWriteInt] = asyncStub.doOp(buildReplyObserver(shardIdx, clientIdx, isWrite));
       needReInit = false;
     }
-    requestObserver[shardIdx][isWriteInt].onNext(builder.build());
+    try {
+      requestObserver[shardIdx][isWriteInt].onNext(builder.build());
+    } catch (RuntimeException e) {
+      recordAsyncFailure("requestObserver.onNext shard=" + shardIdx + " write=" + isWrite, e);
+      throw e;
+    }
+    opsSentByStream[shardIdx][isWriteInt] += batchSize;
     if (isWrite) {
       writeBatchSize[shardIdx] = 0;
     } else {
       readBatchSize[shardIdx] = 0;
     }
     opssent.accumulate(batchSize);
-    if (!skipTermination && opssent.intValue() == opcount) {
-      for (int i = 0; i < shardNum; i++) {
-        builder.setId(-1);
-        builder.setShardIdx(i);
-        for (int j = 0; j < 2; j++) {
-          requestObserver[i][j].onNext(builder.build());
-        }
-        System.out.println("Client " + clientIdx + " sends TerminationMsg to shard " + i);
+    if (opssent.intValue() == opcount) {
+      sendTerminationMessages();
+    }
+  }
+
+  private void sendTerminationMessages() {
+    synchronized(requestObserver) {
+      if (terminationSent) {
+        return;
       }
+
+      for (int i = 0; i < shardNum; i++) {
+        for (int j = 0; j < 2; j++) {
+          if (opsSentByStream[i][j] == 0) {
+            continue;
+          }
+
+          Op.Builder builder = Op.newBuilder();
+          SingleOp.Builder opBuilder = SingleOp.newBuilder();
+          opBuilder.setType(j == 1 ? OpType.PUT : OpType.GET);
+          opBuilder.setKey("__rubble_termination__");
+          opBuilder.setValue("");
+          opBuilder.setTargetMemId(0);
+          builder.setHasEdits(false);
+          builder.setShardIdx(i);
+          builder.setClientIdx(clientIdx);
+          builder.setTime(System.nanoTime());
+          builder.setId(-1);
+          builder.addOps(opBuilder.build());
+          requestObserver[i][j].onNext(builder.build());
+          System.out.println("Client " + clientIdx + " sends TerminationMsg to shard " + i + " write=" + (j == 1));
+        }
+      }
+      terminationSent = true;
+    }
+  }
+
+  private void completeRequestObservers() {
+    synchronized(requestObserver) {
+      if (onCompletedCalled) {
+        return;
+      }
+
+      for (int i = 0; i < shardNum; i++) {
+        for (int j = 0; j < 2; j++) {
+          if (opsSentByStream[i][j] == 0) {
+            continue;
+          }
+          try {
+            requestObserver[i][j].onCompleted();
+          } catch (RuntimeException e) {
+            LOGGER.warn("Failed to complete RubbleDB request observer shard={} write={}",
+                i, j == 1, e);
+          }
+        }
+      }
+      onCompletedCalled = true;
+      System.out.println("requestObserver.onCompleted client: " + clientIdx);
     }
   }
   // [Rubble]

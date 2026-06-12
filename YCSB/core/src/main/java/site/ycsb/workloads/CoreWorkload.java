@@ -697,9 +697,7 @@ public class CoreWorkload extends Workload {
     }
 
     // MODIFIED
-    while ((prevOpsDone + 1) != ((DBWrapper)db).getOpsDone()) {
-
-    }
+    ((DBWrapper)db).awaitOpsDone(prevOpsDone + 1);
 
     return true;
   }
@@ -815,9 +813,7 @@ public class CoreWorkload extends Workload {
     db.read(table, keyname, fields, cells);
 
     // MODIFIED
-    while ((prevOpsDone + 1) != ((DBWrapper)db).getOpsDone()) {
-
-    }
+    ((DBWrapper)db).awaitOpsDone(prevOpsDone + 1);
 
     // MODIFIED
     ((DBWrapper)db).decreaseOpsDone();

@@ -10,7 +10,7 @@ sst_slot_file_size() {
 validate_sst_slot_pool() {
     local dir=$1
     local label=$2
-    local expected_count=${RUBBLE_SST_POOL_SIZE:-5000}
+    local expected_count=${RUBBLE_SST_POOL_SIZE:-4000}
     local expected_size
     local total_count
     local sized_count

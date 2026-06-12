@@ -154,10 +154,10 @@ remote_rubble_env() {
         "$RUBBLE_RF" \
         "${RUBBLE_SHARD_NUM:-$shard_num}" \
         "$local_ip" \
-        "${RUBBLE_SST_PARTITION_BUDGET_GIB:-400}" \
+        "${RUBBLE_SST_PARTITION_BUDGET_GIB:-300}" \
         "${RUBBLE_TARGET_FILE_SIZE_BASE:-67108864}" \
         "${RUBBLE_MAX_NUM_MEMS_IN_FLUSH:-1}" \
-        "${RUBBLE_SST_POOL_SIZE:-5000}" \
+        "${RUBBLE_SST_POOL_SIZE:-4000}" \
         "${RUBBLE_SST_SLOT_PADDING_BYTES:-5242880}"
 }
 

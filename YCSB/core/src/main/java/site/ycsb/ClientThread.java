@@ -122,9 +122,7 @@ public class ClientThread implements Runnable {
     }
 
     // MODIFIED
-    while ((prevOpsDone + 1) != ((DBWrapper)db).getOpsDone()) {
-
-    }
+    ((DBWrapper)db).awaitOpsDone(prevOpsDone + 1);
   }
   // [Rubble]
 
@@ -221,9 +219,7 @@ public class ClientThread implements Runnable {
           }
 
           // MODIFIED
-          while ((prevOpsDone + 1) != ((DBWrapper)db).getOpsDone()) {
-
-          }
+          ((DBWrapper)db).awaitOpsDone(prevOpsDone + 1);
 
           opsdone++;
 
@@ -239,18 +235,12 @@ public class ClientThread implements Runnable {
     } catch (Exception e) {
       e.printStackTrace();
       e.printStackTrace(System.out);
-      System.exit(0);
+      System.exit(1);
     }
 
     try {
       measurements.setIntendedStartTimeNs(0);
-      while (getOpsDone() < opcount) {
-        try {
-          Thread.sleep(1);
-        } catch (InterruptedException e) {
-          e.printStackTrace();
-        }
-      }
+      ((DBWrapper)db).awaitOpsDone(opcount);
       db.cleanup();
     } catch (DBException e) {
       e.printStackTrace();

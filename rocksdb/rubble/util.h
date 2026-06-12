@@ -20,7 +20,7 @@ using std::vector;
 using rocksdb::LoadOptionsFromFile;
 
 constexpr uint64_t kNoFDBRubbleSstPadLen = 5ULL << 20;
-constexpr int kNoFDBRubblePreallocatedSstPoolSize = 5000;
+constexpr int kNoFDBRubblePreallocatedSstPoolSize = 4000;
 
 inline int NoFDBRubbleEnvInt(const char* name, int default_value) {
    const char* value = std::getenv(name);
@@ -37,6 +37,20 @@ inline int NoFDBRubbleEnvInt(const char* name, int default_value) {
       return default_value;
    }
    return static_cast<int>(parsed);
+}
+
+inline bool NoFDBRubbleEnvBool(const char* name, bool default_value) {
+   const char* value = std::getenv(name);
+   if (value == nullptr || *value == '\0') {
+      return default_value;
+   }
+   return std::strcmp(value, "1") == 0 ||
+          std::strcmp(value, "true") == 0 ||
+          std::strcmp(value, "TRUE") == 0 ||
+          std::strcmp(value, "yes") == 0 ||
+          std::strcmp(value, "YES") == 0 ||
+          std::strcmp(value, "on") == 0 ||
+          std::strcmp(value, "ON") == 0;
 }
 
 const char* ParseCmdPara( char* argv,const char* para) {
@@ -237,11 +251,21 @@ rocksdb::DB* GetDBInstance(const string& db_path, const string& sst_dir,
 
    std::string current_fname = rocksdb::CurrentFileName(db_path);
 
-   // It's not a clean start
+   bool allow_existing_db = NoFDBRubbleEnvBool("RUBBLE_ALLOW_EXISTING_DB", false);
    s = db_options.env->FileExists(current_fname);
-   assert(!s.ok());
+   if (s.ok()) {
+      std::cout << "[existing db] " << current_fname << "\n";
+      assert(allow_existing_db);
+   } else {
+      assert(s.IsNotFound());
+   }
    s = db_options.env->FileExists(map_log_fname);
-   assert(!s.ok());
+   if (s.ok()) {
+      std::cout << "[existing sst map log] " << map_log_fname << "\n";
+      assert(allow_existing_db);
+   } else {
+      assert(s.IsNotFound());
+   }
 
   std::cout << "[info log fname] " << rubble_info_log_fname << "\n";
   std::cout << "[sst map log fname] " << map_log_fname << "\n";

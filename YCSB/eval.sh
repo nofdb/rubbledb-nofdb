@@ -21,9 +21,10 @@ username=$9
 cpu_num=$(( 1 * client_num ))
 RUBBLE_TARGET_FILE_SIZE_BASE="${RUBBLE_TARGET_FILE_SIZE_BASE:-67108864}"
 RUBBLE_MAX_NUM_MEMS_IN_FLUSH="${RUBBLE_MAX_NUM_MEMS_IN_FLUSH:-1}"
-RUBBLE_SST_POOL_SIZE="${RUBBLE_SST_POOL_SIZE:-5000}"
+RUBBLE_SST_POOL_SIZE="${RUBBLE_SST_POOL_SIZE:-4000}"
 RUBBLE_SST_SLOT_PADDING_BYTES="${RUBBLE_SST_SLOT_PADDING_BYTES:-5242880}"
 RUBBLE_SKIP_LEGACY_POSTPROCESS="${RUBBLE_SKIP_LEGACY_POSTPROCESS:-0}"
+RUBBLE_REPLY_TIMEOUT_MS="${RUBBLE_REPLY_TIMEOUT_MS:-120000}"
 RUBBLE_CLIENT_IP="${RUBBLE_CLIENT_IP:-10.10.1.1}"
 RUBBLE_RF="${RUBBLE_RF:-${rf}}"
 if [ -z "${RUBBLE_NODE_IPS:-}" ]; then
@@ -43,6 +44,9 @@ fi
 RUBBLE_NODE_IPS="$(IFS=,; echo "${RUBBLE_NODE_IP_ARRAY[*]}")"
 
 echo -e "\033[0;32m ${phase} ${workload} ${mode} \033[0m"
+echo "[rubbledb-eval] phase=${phase} workload=${workload} mode=${mode} rf=${rf} shard_num=${shard_num} client_num=${client_num} rate=${rate}"
+echo "[rubbledb-eval] recordcount=${RUBBLE_YCSB_RECORD_COUNT:-workload_default} operationcount=${RUBBLE_YCSB_OPERATION_COUNT:-workload_default} reply_timeout_ms=${RUBBLE_REPLY_TIMEOUT_MS}"
+echo "[rubbledb-eval] recovery_enabled=${RUBBLE_RECOVERY_ENABLED:-false} client_ip=${RUBBLE_CLIENT_IP} node_ips=${RUBBLE_NODE_IPS}"
 
 replicator_port=50040
 shard_port=50050
@@ -116,6 +120,30 @@ kill_server_cpu_monitor()
     done
 }
 
+snapshot_db_nodes()
+{
+    local label=$1
+    for (( i=0; i<${rf}; i++ ))
+    do
+        local ip=$(rubble_server_ip "$i")
+        local snapshot_file="db_nodes-${label}-${suffix}.out"
+        ssh_with_retry ${ip} "cd ${rubble_dir}; { \
+            date '+snapshot_time=%Y-%m-%dT%H:%M:%S%z'; \
+            echo 'label=${label}'; \
+            echo 'db_node_processes:'; \
+            ps -eo pid,ppid,stat,lstart,cmd | grep -F './db_node' | grep -v grep || true; \
+            echo 'monitor_pid_file:'; \
+            if [ -f ${cpu_monitor_pid} ]; then \
+                cat ${cpu_monitor_pid}; \
+                pid=\$(cat ${cpu_monitor_pid}); \
+                ps -p \"\$pid\" -o pid,ppid,stat,lstart,cmd 2>/dev/null || true; \
+            else \
+                echo 'missing'; \
+            fi; \
+        } > ${snapshot_file};"
+    done
+}
+
 launch_node()
 {
     local ip=$1
@@ -179,43 +207,23 @@ launch_all_nodes()
     done
 }
 
-launch_existing_nodes()
-{
-    for (( i=0; i<${rf}; i++ ))
-    do
-        local ip=$(rubble_server_ip "$i")
-        ssh_without_retry ${ip} "cd ${rubble_dir}; sudo pkill -f server_start_monitor; sudo pkill -f server_kill_monitor;"
-        ssh_with_retry ${ip} "cd ${rubble_dir}; sudo killall db_node dstat iostat perf top python3 nethogs > /dev/null 2>&1;"
-        ssh_with_retry ${ip} "cd ${rubble_dir}; sudo bash change-mode.sh ${mode} 1 4;"
-    done
-    set_cgroups
-
-    for (( i=0; i<${shard_num}; i++ ))
-    do
-        local port=$(($shard_port + $i))
-        local primary_ip="$(rubble_server_ip $(( i % rf ))):$port"
-
-        for (( j=0; j<${rf}; j++ ))
-        do
-            local ip="$(rubble_server_ip $(((i + j) % rf)))"
-            if [ $j -eq $(($rf - 1)) ]
-            then
-                local next_ip="${RUBBLE_CLIENT_IP}:${replicator_port}"
-            else
-                local next_ip="$(rubble_server_ip $(((i + j + 1) % rf))):$port"
-            fi
-            launch_node $ip $port ${next_ip} $i $j $primary_ip
-        done
-    done
-}
-
 start_replicator()
 {
+    if [ "$phase" = run ]; then
+        if pgrep -f 'site[.]ycsb[.]db[.]rocksdb[.]Replicator' >/dev/null 2>&1; then
+            echo "[rubbledb-eval] reusing live replicator process from load phase"
+            return 0
+        fi
+        echo "[rubbledb-eval] missing live replicator for run phase" >&2
+        exit 5
+    fi
+
     sudo killall java > /dev/null 2>&1 || true
     replicator_args=$(assemble_args)
-    ./bin/ycsb.sh replicator rocksdb -s -P workloads/workload${workload} \
+    nohup ./bin/ycsb.sh replicator rocksdb -s -P workloads/workload${workload} \
         -p port=$replicator_port $replicator_args -p replica=$rf \
         -p rubble.recovery.enabled=${RUBBLE_RECOVERY_ENABLED:-false} > replicator.out 2>&1 &
+    echo $! > replicator.pid
 }
 
 record_stats()
@@ -297,6 +305,15 @@ massacre()
     done
 }
 
+kill_server_measurement_tools()
+{
+    for (( i=0; i<${rf}; i++ ))
+    do
+        local ip=$(rubble_server_ip "$i")
+        ssh_with_retry ${ip} "sudo killall dstat iostat perf top python3 nethogs;"
+    done
+}
+
 recreate_sst_pool()
 {
     echo "Recreating SST Pool......"
@@ -370,8 +387,15 @@ get_results()
 # }
 
 
-# 0. clean the environment
-massacre
+# 0. Clean the environment. In NoFDB experiment 04, the paired read run reuses
+# the live db_node and replicator processes left by the immediately preceding
+# load phase.
+if [ "$phase" = run ]; then
+    kill_server_measurement_tools
+    snapshot_db_nodes "run-after-reuse-cleanup"
+else
+    massacre
+fi
 
 # 每次跑之前都清理一下 sst-pool
 # recreate_sst_pool
@@ -380,26 +404,29 @@ massacre
 mkdir -p "${output_dir}"
 mkdir -p "${output_dir}/figures"
 
-# 1. start db instances
-launch_all_nodes
+# 1. start db instances. A measured load starts from a clean DB. A measured run
+# must reuse the DB created by an earlier load phase.
+case "$phase" in
+    load)
+        launch_all_nodes
+        ;;
+    run)
+        echo "[rubbledb-eval] reusing live db_node processes from load phase"
+        snapshot_db_nodes "run-before-replicator"
+        ;;
+    *)
+        echo "unsupported phase: ${phase}; expected load or run" >&2
+        exit 3
+        ;;
+esac
 
 # 2. start the replicator
 start_replicator
 
-# 3. load the database
+# 3. run the selected YCSB phase
 # update_workload_file
 sleep_ms=1000
 echo "" > ycsb.out
-if [ $phase != load ]; then
-    relax_cpu
-
-    RUBBLE_YCSB_SKIP_TERMINATION=1 \
-        bash load.sh $workload localhost:$replicator_port $shard_num $sleep_ms 120000 $client_num > ycsb.out 2>&1
-
-    wait_pending_jobs
-
-    set_cgroups
-fi
 
 # 4. record performance metrics
 record_stats
@@ -409,12 +436,29 @@ start_server_cpu_monitor
 
 # 5. run YCSB
 bash $phase.sh $workload localhost:$replicator_port $shard_num $sleep_ms $rate $client_num >> ycsb.out 2>&1
+ycsb_rc=$?
 
-# 6. kill all processes
-massacre
+pending_rc=0
+if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ]; then
+    wait_pending_jobs
+    pending_rc=$?
+fi
+
+# 6. Kill all processes, unless this successful load is paired with an
+# immediate read run that reuses the same live service.
+if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ] && [ "$pending_rc" -eq 0 ]; then
+    echo "[rubbledb-eval] preserving live db_node and replicator processes for paired run phase"
+    kill_server_measurement_tools
+    snapshot_db_nodes "load-after-measurement-cleanup"
+else
+    massacre
+fi
 
 # 关闭远端 monitor
 kill_server_cpu_monitor
+if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ] && [ "$pending_rc" -eq 0 ]; then
+    snapshot_db_nodes "load-after-monitor-cleanup"
+fi
 
 # 7. save results and plot figures
 start_cut=1000
@@ -428,4 +472,11 @@ else
     grep Throughput ycsb.out || true
     cp ycsb.out ${output_dir}/ycsb-${suffix}.out 2>/dev/null || true
     cp replicator.out ${output_dir}/replicator-${suffix}.out 2>/dev/null || true
+fi
+
+if [ "$ycsb_rc" -ne 0 ]; then
+    exit "$ycsb_rc"
+fi
+if [ "$pending_rc" -ne 0 ]; then
+    exit "$pending_rc"
 fi

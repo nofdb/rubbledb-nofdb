@@ -191,8 +191,6 @@ class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
     std::string SetSyncReplyMessage();
     void SetDoOpReplyMessage(OpReply *reply);
 
-    void PersistData();
-
     void poll_op_buffer(Forwarder* forwarder, ReplyClient* reply_client,
                           std::map<uint64_t, std::queue<SingleOp*>>* op_buffer);
 

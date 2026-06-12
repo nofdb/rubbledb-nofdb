@@ -13,11 +13,11 @@ fi
 nvme_dev="${RUBBLE_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-/dev/nvme1n1}}"
 DATA_PATH="${RUBBLE_DATA_PATH:-/mnt/data}"
 SST_PATH="${RUBBLE_SST_PATH:-/mnt/sst}"
-RUBBLE_SST_PARTITION_BUDGET_GIB="${RUBBLE_SST_PARTITION_BUDGET_GIB:-400}"
+RUBBLE_SST_PARTITION_BUDGET_GIB="${RUBBLE_SST_PARTITION_BUDGET_GIB:-300}"
 RUBBLE_PARTITION_WAIT_TIMEOUT_SECONDS="${RUBBLE_PARTITION_WAIT_TIMEOUT_SECONDS:-30}"
 RUBBLE_TARGET_FILE_SIZE_BASE="${RUBBLE_TARGET_FILE_SIZE_BASE:-67108864}"
 RUBBLE_MAX_NUM_MEMS_IN_FLUSH="${RUBBLE_MAX_NUM_MEMS_IN_FLUSH:-1}"
-RUBBLE_SST_POOL_SIZE="${RUBBLE_SST_POOL_SIZE:-5000}"
+RUBBLE_SST_POOL_SIZE="${RUBBLE_SST_POOL_SIZE:-4000}"
 RUBBLE_SST_SLOT_PADDING_BYTES="${RUBBLE_SST_SLOT_PADDING_BYTES:-5242880}"
 
 install_dependencies() {
@@ -32,6 +32,23 @@ cleanup_stale_rubble_processes() {
     pkill -f '[s]erver_start_monitor.sh' || true
     pkill -f '[s]erver_kill_monitor.sh' || true
     killall db_node dstat iostat perf top nethogs 2>/dev/null || true
+}
+
+cleanup_stale_nvmeof_state() {
+    local mountpoint
+    local subsys
+
+    for mountpoint in /mnt/remote-sst/node-*; do
+        [ -e "$mountpoint" ] || continue
+        umount "$mountpoint" >/dev/null 2>&1 || umount -l "$mountpoint" >/dev/null 2>&1 || true
+    done
+
+    while read -r subsys; do
+        [ -n "$subsys" ] || continue
+        nvme disconnect -n "$subsys" >/dev/null 2>&1 || true
+    done < <(nvme list-subsys 2>/dev/null | sed -n 's/.*NQN=\(subsystem[0-9][0-9]*\).*/\1/p' | sort -u)
+
+    udevadm settle >/dev/null 2>&1 || true
 }
 
 unmount_mountpoint() {
@@ -90,6 +107,7 @@ partition_disk() {
     fi
 
     cleanup_stale_rubble_processes
+    cleanup_stale_nvmeof_state
     unmount_data_device_tree "$nvme_dev"
     wipefs -a "$nvme_dev"
 
@@ -147,10 +165,8 @@ partition_disk() {
 # └─partition N
 # partition 1 will be mounted to /mnt/data, and partitions {2..N} will
 # be mounted to /mnt/sst/node-x, which holds SST files from node-x in Rubble
-# 1个shard的话，那么节点1分区成node2、node3，每个分区下有1个shard，
-# 每个shard的池大小为N。所以只要2N < 1.5T即可。其中 N 必须要 >= 64MiB * 5000
-# 2个shard的话，那么节点1分区成node2、node3，每个分区下有2个shard，
-# 每个shard的池大小为N。所以只要4N < 1.5T即可。其中 N 必须要 >= 64MiB * 5000
+# Each remote-node partition must fit the selected per-shard SST pool.
+# Experiment 04 uses 4000 slots of 64 MiB + 5 MiB each.
 # partition_disk()
 # {
 #     sudo apt install -y nvme-cli
@@ -158,9 +174,9 @@ partition_disk() {
 #     local shard_num=$1
 #     local rf=$2
 
-#     # MODIFIED: 100G --> 400G
+#     # MODIFIED: 100G --> harness-selected default 300G
 #     # pool_size 指的是每个 shard 的池大小
-#     local pool_size=400
+#     local pool_size=300
 #     local data_part_size=$(( 50 + shard_num * 16 ))
 #     local remote_node_num=$(( rf - 1 ))
 #     local shard_per_node=$(( shard_num / rf ))

@@ -104,7 +104,7 @@ The imported RocksDB/Rubble version changes deployment and RubbleDB runtime para
 - Uses 64 MiB SST/memtable-oriented settings for RubbleDB config.
 - Increases SST pool sizing and padding used by RubbleDB setup scripts.
 - Adds server CPU monitor start/stop scripts and output collection into `/users/${username}/outputs`.
-- Keeps the imported RubbleDB write path with `wo.disableWAL = true`.
+- Enables RocksDB WAL in the RubbleDB write path for NoFDB baseline durability.
 
 ### Harness Boundary
 

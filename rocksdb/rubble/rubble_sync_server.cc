@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <unistd.h>
 #include <error.h>
+#include <string>
 #include <string.h>
 #include <shared_mutex>
 #include <limits>
@@ -21,7 +22,6 @@ static std::atomic<uint32_t> reply_counter{0};
 static std::atomic<uint32_t> thread_counter{0};
 static std::atomic<int> num_stream{0};
 static std::unordered_map<std::thread::id, uint32_t> map;
-static std::mutex exit_mu;
 static std::mutex debug_mu;
 static std::mutex buffers_mu;
 static std::map<uint64_t, uint64_t> primary_op_cnt_map;
@@ -242,8 +242,6 @@ Status RubbleKvServiceImpl::DoOp(ServerContext* context,
     num_stream.fetch_add(-1);
     // std::cout << "num_stream: " << num_stream.load() << std::endl;
 
-    PersistData();
-    
     // std::cout << "end while loop with " << r_op_counter_.load() << " read and " 
     //           << w_op_counter_.load() << " write ops done. client "
     //           << client_idx << " shard " << shard_idx << std::endl;
@@ -281,28 +279,6 @@ void RubbleKvServiceImpl::SetDoOpReplyMessage(OpReply *reply) {
     std::cout << "deleted slots: " << deleted_slots_json.dump() << std::endl;
   }
   deleted_slots_.clear();
-}
-
-void RubbleKvServiceImpl::PersistData() {
-    if (num_stream.load() == 0) {
-        exit_mu.lock();
-        if (num_stream.load() == 0) {
-            num_stream.fetch_add(-1);
-            // std::cout << "Flushing DB\n";
-            rocksdb::FlushOptions opt;
-            opt.wait = false;
-            impl_->Flush(opt);
-
-            int mem_num = default_cf_->imm()->current()->GetMemlist().size();
-            uint64_t mem_id = default_cf_->mem()->GetID();
-            uint64_t num_entries = default_cf_->mem()->num_entries();
-
-            // std::cout << "Flushed DB mem_num: " << mem_num
-            //           << " mem_id: " << mem_id 
-            //           << " num_entries: " << num_entries << std::endl;
-        }
-        exit_mu.unlock();
-    }
 }
 
 void RubbleKvServiceImpl::CleanBufferedOps(Forwarder* forwarder,
@@ -500,8 +476,7 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
   SingleOpReply* singleOpReply;
   OpReply* reply = (OpReply*)singleOp->reply_ptr();
   rocksdb::WriteOptions wo = rocksdb::WriteOptions();
-  // MODIFIED
-  wo.disableWAL = true;
+  wo.disableWAL = false;
   int iterations = 0;
   int record_cnt;
   rocksdb::ReadOptions ro = rocksdb::ReadOptions(/*verify_checksums*/true, /*fill_cache*/true);
@@ -514,7 +489,13 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
       // std::cout << "Get status: " << s.ToString() << " key: " << singleOp->key() << std::endl;
       r_op_counter_.fetch_add(1);
       if (!s.ok()){
-        RUBBLE_LOG_ERROR(logger_, "Get Failed : %s \n", s.ToString().c_str());
+        RUBBLE_LOG_ERROR(logger_, "Get Failed : %s key: %s \n",
+                         s.ToString().c_str(), singleOp->key().c_str());
+        std::cout << "[nofdb] GET failed status=" << s.ToString()
+                  << " key=" << singleOp->key()
+                  << " is_primary=" << (is_head_ ? "true" : "false")
+                  << " is_tail=" << (is_tail_ ? "true" : "false")
+                  << std::endl;
         assert(false);
       }
       
