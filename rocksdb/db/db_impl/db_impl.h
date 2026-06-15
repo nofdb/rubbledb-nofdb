@@ -1030,7 +1030,10 @@ class DBImpl : public DB {
     ColumnFamilyData* cfd, SuperVersionContext* sv_context,
     const MutableCFOptions& mutable_cf_options) {
     InstallSuperVersionAndScheduleWork(cfd, sv_context, mutable_cf_options);
-    bg_cv_.SignalAll();
+    if (!(immutable_db_options_.is_rubble &&
+          !immutable_db_options_.is_primary)) {
+      bg_cv_.SignalAll();
+    }
   }
 
  protected:

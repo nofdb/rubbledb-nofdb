@@ -101,7 +101,7 @@ mount_remote_disk() {
     fi
 
     mkdir -p "$mount_point"
-    ensure_unmounted "$mount_point"
+    ensure_remote_unmounted "$mount_point"
     if ! mount "$remote_dev" "$mount_point"; then
         if [ "${RUBBLE_ALLOW_REMOTE_FSCK:-0}" -eq 1 ] || [ "$allow_fsck" -eq 1 ]; then
             fsck.ext4 -y "$remote_dev" || true
@@ -111,15 +111,24 @@ mount_remote_disk() {
             exit 1
         fi
     fi
-    findmnt -rn "$mount_point" >/dev/null
+    findmnt -rn --mountpoint "$mount_point" >/dev/null
     validate_remote_sst_mount "$remote_nid" "$rf" "$shard_num"
 }
 
 ensure_unmounted() {
     local target=$1
 
-    if findmnt -rn --target "$target" >/dev/null 2>&1; then
-        umount "$target" >/dev/null 2>&1 || umount -l "$target" >/dev/null 2>&1 || true
+    if findmnt -rn --mountpoint "$target" >/dev/null 2>&1; then
+        rubble_run_with_timeout 10 umount "$target" >/dev/null 2>&1 || \
+            rubble_run_with_timeout 10 umount -l "$target" >/dev/null 2>&1 || true
+    fi
+}
+
+ensure_remote_unmounted() {
+    local target=$1
+
+    if findmnt -rn --mountpoint "$target" >/dev/null 2>&1; then
+        rubble_run_with_timeout 5 umount -l "$target" >/dev/null 2>&1 || true
     fi
 }
 
@@ -132,7 +141,7 @@ mount_target_data_disk() {
     assert_approved_data_device "$RUBBLE_DATA_DEVICE"
 
     mkdir -p /mnt/data /mnt/sst
-    if [ "$(findmnt -rn --target /mnt/data -o SOURCE 2>/dev/null || true)" != "$data_part" ]; then
+    if [ "$(findmnt -rn --mountpoint /mnt/data -o SOURCE 2>/dev/null || true)" != "$data_part" ]; then
         ensure_unmounted /mnt/data
         mount "$data_part" /mnt/data
     fi
@@ -143,8 +152,8 @@ mount_target_data_disk() {
             mkdir -p /mnt/sst/node-${nid}
             ensure_unmounted /mnt/sst/node-${nid}
             if ! mount -o ro,noload "$sst_part" /mnt/sst/node-${nid}; then
-                fsck.ext4 -y "$sst_part" || true
-                mount -o ro,noload "$sst_part" /mnt/sst/node-${nid}
+                echo "Failed to mount local RubbleDB SST partition ${sst_part} at /mnt/sst/node-${nid}; refusing automatic fsck" >&2
+                return 1
             fi
             pid=$(( pid + 1 ))
         fi
@@ -164,8 +173,9 @@ setup_as_target() {
     /usr/local/etc/emulab/rc/rc.ifconfig shutdown
     /usr/local/etc/emulab/rc/rc.ifconfig boot
 
-    cleanup_remote_sst_mounts
     disconnect_stale_rubble_subsystems
+    cleanup_remote_sst_mounts
+    cleanup_stale_nvmeof_targets
 
     if [ $offload -eq 1 ]; then
         modprobe -r nvme
@@ -216,7 +226,8 @@ disconnect_subsystem() {
     local deadline=$(( SECONDS + 20 ))
 
     while nvme list-subsys 2>/dev/null | grep -q "NQN=${subsys}"; do
-        nvme disconnect -n "$subsys" >/dev/null 2>&1 || true
+        rubble_run_with_timeout 5 nvme disconnect -n "$subsys" >/dev/null 2>&1 || true
+        rubble_delete_stale_nvmeof_controllers "$subsys"
         if [ "$SECONDS" -ge "$deadline" ]; then
             echo "Timed out disconnecting stale NVMe subsystem ${subsys}" >&2
             break
@@ -227,12 +238,7 @@ disconnect_subsystem() {
 }
 
 cleanup_remote_sst_mounts() {
-    local mount_point
-
-    for mount_point in /mnt/remote-sst/node-*; do
-        [ -e "$mount_point" ] || continue
-        ensure_unmounted "$mount_point"
-    done
+    rubble_lazy_unmount_remote_sst_mounts
 }
 
 disconnect_stale_rubble_subsystems() {
@@ -315,8 +321,8 @@ setup_as_host() {
     local remote_disk_verified=0
 
     modprobe nvme-rdma
-    ensure_unmounted /mnt/remote-sst/node-${nid}
     disconnect_subsystem "$subsys"
+    ensure_remote_unmounted /mnt/remote-sst/node-${nid}
     local before=`nvme list`
     local before_names
     before_names="$(lsblk -dn -o NAME | grep -E '^nvme[0-9]+n[0-9]+$' || true)"

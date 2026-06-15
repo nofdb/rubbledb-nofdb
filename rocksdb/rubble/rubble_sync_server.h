@@ -140,6 +140,14 @@ class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
     // check if it's OK to execute a buffered request
     bool should_execute(uint64_t target_mem_id);
 
+    bool IsMemtableBoundary(const Op* op);
+
+    void ApplyMemtableBoundary(uint64_t sealed_mem_id,
+                               uint64_t sealed_mem_op_count,
+                               uint64_t next_mem_id);
+
+    void ForwardMemtableBoundaries(const Op* op, Forwarder* forwarder);
+
     // actually handle an op request
     void HandleOp(Op* op, OpReply* reply,
                   Forwarder* forwarder, ReplyClient* reply_client,
@@ -163,6 +171,8 @@ class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
     void ApplyBufferedVersionEdits();
     
     bool IsReady(const rocksdb::VersionEdit& edit);
+
+    bool HasImmutableMemTable(uint64_t mem_id);
 
     bool IsTermination(Op* op);
 
@@ -188,7 +198,7 @@ class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
     rocksdb::IOStatus DeleteSstFiles(const rocksdb::VersionEdit& edit);
     // set the reply message according to the status
     void SetReplyMessage(SyncReply* reply, const rocksdb::Status& s, bool is_flush, bool is_trivial_move);
-    std::string SetSyncReplyMessage();
+    std::string SetSyncReplyMessage(bool* has_deleted_slots = nullptr);
     void SetDoOpReplyMessage(OpReply *reply);
 
     void poll_op_buffer(Forwarder* forwarder, ReplyClient* reply_client,

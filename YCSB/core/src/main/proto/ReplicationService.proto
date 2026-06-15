@@ -26,7 +26,12 @@ enum OpType {
     PUT = 1;
     DELETE = 2;
     UPDATE = 3;
-	SCAN = 4;
+    SCAN = 4;
+}
+
+enum OpKind {
+    OP_NORMAL = 0;
+    OP_MEMTABLE_BOUNDARY = 1;
 }
 
 message Op {
@@ -37,6 +42,10 @@ message Op {
     repeated SingleOp ops = 5;
     int64 time = 6;
     int32 id = 7;
+    OpKind op_kind = 8;
+    uint64 sealed_mem_id = 9;
+    uint64 sealed_mem_op_count = 10;
+    uint64 next_mem_id = 11;
     // repeated string status = 7;
     // repeated string value = 8;
 }

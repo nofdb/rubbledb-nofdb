@@ -10,7 +10,7 @@ else
     source /root/helper.sh
 fi
 
-nvme_dev="${RUBBLE_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-/dev/nvme1n1}}"
+nvme_dev="${RUBBLE_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-}}"
 DATA_PATH="${RUBBLE_DATA_PATH:-/mnt/data}"
 SST_PATH="${RUBBLE_SST_PATH:-/mnt/sst}"
 RUBBLE_SST_PARTITION_BUDGET_GIB="${RUBBLE_SST_PARTITION_BUDGET_GIB:-300}"
@@ -35,33 +35,21 @@ cleanup_stale_rubble_processes() {
 }
 
 cleanup_stale_nvmeof_state() {
-    local mountpoint
-    local subsys
-
-    for mountpoint in /mnt/remote-sst/node-*; do
-        [ -e "$mountpoint" ] || continue
-        umount "$mountpoint" >/dev/null 2>&1 || umount -l "$mountpoint" >/dev/null 2>&1 || true
-    done
-
-    while read -r subsys; do
-        [ -n "$subsys" ] || continue
-        nvme disconnect -n "$subsys" >/dev/null 2>&1 || true
-    done < <(nvme list-subsys 2>/dev/null | sed -n 's/.*NQN=\(subsystem[0-9][0-9]*\).*/\1/p' | sort -u)
-
-    udevadm settle >/dev/null 2>&1 || true
+    rubble_disconnect_stale_nvmeof_hosts
+    cleanup_stale_nvmeof_targets
 }
 
 unmount_mountpoint() {
     local mountpoint=$1
 
-    umount "$mountpoint" 2>/dev/null && return 0
+    rubble_run_with_timeout 10 umount "$mountpoint" 2>/dev/null && return 0
     if command -v fuser >/dev/null 2>&1; then
         fuser -km "$mountpoint" >/dev/null 2>&1 || true
         sleep 1
-        umount "$mountpoint" 2>/dev/null && return 0
+        rubble_run_with_timeout 10 umount "$mountpoint" 2>/dev/null && return 0
     fi
 
-    umount -l "$mountpoint"
+    rubble_run_with_timeout 10 umount -l "$mountpoint"
 }
 
 unmount_data_device_tree() {
@@ -211,6 +199,56 @@ partition_disk() {
 setup_grpc() {
     local GPRC_VERSION=1.34.0
     local NUM_JOBS=`nproc`
+    local MY_INSTALL_DIR="${RUBBLE_GRPC_INSTALL_DIR:-/root}"
+    local GRPC_SRC_DIR="${RUBBLE_GRPC_SOURCE_DIR:-/root/deps/grpc-v${GPRC_VERSION}}"
+    local GRPC_BUILD_DIR="${RUBBLE_GRPC_BUILD_DIR:-/root/build/grpc-v${GPRC_VERSION}}"
+
+    mkdir -p "$MY_INSTALL_DIR" "$(dirname "$GRPC_SRC_DIR")" "$GRPC_BUILD_DIR"
+
+    export PATH="$PATH:$MY_INSTALL_DIR/bin"
+
+    if [ -x "${MY_INSTALL_DIR}/bin/protoc" ] && \
+       [ -f "${MY_INSTALL_DIR}/lib/cmake/grpc/gRPCConfig.cmake" ]; then
+        echo "grpc ${GPRC_VERSION} already installed in ${MY_INSTALL_DIR}; skip build"
+        return
+    fi
+
+    if [ ! -d "${GRPC_SRC_DIR}/.git" ] || \
+       [ ! -d "${GRPC_SRC_DIR}/third_party/protobuf/.git" ]; then
+        rm -rf "$GRPC_SRC_DIR"
+        git clone --recurse-submodules -b v${GPRC_VERSION} https://github.com/grpc/grpc "$GRPC_SRC_DIR"
+    else
+        git -C "$GRPC_SRC_DIR" submodule update --init --recursive
+    fi
+
+    cmake -S "$GRPC_SRC_DIR" -B "$GRPC_BUILD_DIR" \
+        -DgRPC_INSTALL=ON \
+        -DgRPC_BUILD_TESTS=OFF \
+        -DCMAKE_INSTALL_PREFIX=$MY_INSTALL_DIR
+    cmake --build "$GRPC_BUILD_DIR" -j${NUM_JOBS}
+    cmake --install "$GRPC_BUILD_DIR"
+
+    echo "grpc build success"
+
+    if [ "${RUBBLE_GRPC_BUILD_HELLOWORLD:-0}" = "1" ]; then
+        echo "building grpc hello world example"
+        pushd "${GRPC_SRC_DIR}/examples/cpp/helloworld"
+        mkdir -p cmake/build
+        pushd cmake/build
+        cmake -DCMAKE_PREFIX_PATH=$MY_INSTALL_DIR ../..
+        make -j${NUM_JOBS}
+        popd
+        popd
+        echo "hello world example build success"
+    fi
+
+    export PATH="/root:$PATH"
+    grep -qxF 'export PATH=/root:$PATH' /root/.bashrc || echo 'export PATH=/root:$PATH' >> /root/.bashrc
+}
+
+setup_grpc_legacy() {
+    local GPRC_VERSION=1.34.0
+    local NUM_JOBS=`nproc`
 
     MY_INSTALL_DIR=/root
     mkdir -p $MY_INSTALL_DIR
@@ -291,6 +329,12 @@ setup_rocksdb() {
                 ${nid} \
                 ${sid} \
                 ${RUBBLE_SST_SLOT_PADDING_BYTES} > /dev/null 2>&1
+            local expected_size=$(( RUBBLE_TARGET_FILE_SIZE_BASE + RUBBLE_SST_SLOT_PADDING_BYTES ))
+            local sized_count=$( find "${shard_dir}" -maxdepth 1 -type f -size "${expected_size}c" | wc -l | tr -d ' ' )
+            if [ "$sized_count" -ne "$RUBBLE_SST_POOL_SIZE" ]; then
+                echo "Bad RubbleDB SST slot pool after create: dir=${shard_dir} sized_files=${sized_count} expected_files=${RUBBLE_SST_POOL_SIZE} expected_size=${expected_size}" >&2
+                exit 1
+            fi
         fi
     done
     wait

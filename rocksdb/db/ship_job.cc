@@ -126,6 +126,11 @@ std::string VersionEditsToJson(uint64_t next_file_number,
     if (edit_list.back()->IsFlush()) {
         res["IsFlush"] = true;
         res["BatchCount"] = edit_list.back()->GetBatchCount();
+        std::vector<uint64_t> mem_ids;
+        for (auto e : edit_list) {
+            mem_ids.insert(mem_ids.end(), e->mem_ids.begin(), e->mem_ids.end());
+        }
+        res["MemIds"] = mem_ids;
     } else if (edit_list.back()->IsTrivialMove()) {
         res["IsTrivial"] = true;
     }

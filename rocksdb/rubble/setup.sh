@@ -137,6 +137,10 @@ fi
 RUBBLE_RF="${RUBBLE_RF:-$rf}"
 
 read -r -a rubble_node_internal_ips <<< "${RUBBLE_NODE_IPS//,/ }"
+rubble_node_data_devices_csv="${RUBBLE_NODE_DATA_DEVICES:-}"
+rubble_node_approved_data_devices_csv="${RUBBLE_NODE_APPROVED_DATA_DEVICES:-${RUBBLE_NODE_DATA_DEVICES:-}}"
+read -r -a rubble_node_data_devices <<< "${rubble_node_data_devices_csv//,/ }"
+read -r -a rubble_node_approved_data_devices <<< "${rubble_node_approved_data_devices_csv//,/ }"
 
 rubble_node_internal_ip() {
     local idx=$1
@@ -144,11 +148,42 @@ rubble_node_internal_ip() {
     printf '%s\n' "$value"
 }
 
+rubble_validate_data_device() {
+    local value=$1
+    local label=$2
+
+    if [[ -z "$value" || "$value" == "per-node" || "$value" != /dev/* ]]; then
+        echo "Invalid ${label}: ${value}; expected concrete /dev/... for this server" >&2
+        exit 1
+    fi
+}
+
+rubble_node_data_device() {
+    local idx=$1
+    local value="${rubble_node_data_devices[$idx]:-${RUBBLE_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-}}}"
+    rubble_validate_data_device "$value" "RUBBLE_NODE_DATA_DEVICES[$idx]"
+    printf '%s\n' "$value"
+}
+
+rubble_node_approved_data_device() {
+    local idx=$1
+    local fallback
+    fallback="$(rubble_node_data_device "$idx")"
+    local value="${rubble_node_approved_data_devices[$idx]:-${RUBBLE_APPROVED_DATA_DEVICE:-$fallback}}"
+    rubble_validate_data_device "$value" "RUBBLE_NODE_APPROVED_DATA_DEVICES[$idx]"
+    printf '%s\n' "$value"
+}
+
 remote_rubble_env() {
     local local_ip=$1
+    local idx=${2:-0}
+    local data_device
+    local approved_data_device
+    data_device="$(rubble_node_data_device "$idx")"
+    approved_data_device="$(rubble_node_approved_data_device "$idx")"
     printf 'RUBBLE_DATA_DEVICE=%q RUBBLE_APPROVED_DATA_DEVICE=%q RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_SHARD_NUM=%q RUBBLE_LOCAL_IP=%q RUBBLE_SST_PARTITION_BUDGET_GIB=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q ' \
-        "${RUBBLE_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-/dev/nvme1n1}}" \
-        "${RUBBLE_APPROVED_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-/dev/nvme1n1}}" \
+        "$data_device" \
+        "$approved_data_device" \
         "$RUBBLE_CLIENT_IP" \
         "$RUBBLE_NODE_IPS" \
         "$RUBBLE_RF" \
@@ -166,7 +201,7 @@ if [ "${start_from_step}" -le 3 ]; then
     for (( i=0; i<rf; i++ )); do
         ip=${rubble_node_hosts[$i]}
         local_ip=$(rubble_node_internal_ip "$i")
-        env_cmd=$(remote_rubble_env "$local_ip")
+        env_cmd=$(remote_rubble_env "$local_ip" "$i")
         if [ "${skip_source_sync}" -eq 0 ]; then
             if ! sync_dir_to_remote "${RUBBLE_REPO_ROOT}/rocksdb" "$ip" "${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb"; then
                 echo "Failed to sync RubbleDB source to ${ip}" >&2
@@ -239,7 +274,7 @@ if [ "${start_from_step}" -le 4 ]; then
     for (( i=0; i<rf; i++ )); do
         ip=${rubble_node_hosts[$i]}
         local_ip=$(rubble_node_internal_ip "$i")
-        env_cmd=$(remote_rubble_env "$local_ip")
+        env_cmd=$(remote_rubble_env "$local_ip" "$i")
         ssh_root_retry "$ip" "cp ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble/helper.sh /root/helper.sh; cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} bash setup-nvmeof.sh target ${is_mlnx} ${rf} ${shard_num} ${log}" &
         nvmeof_target_pids+=( "$!" )
     done
@@ -263,7 +298,7 @@ if [ "${start_from_step}" -le 4 ]; then
                 ip=${rubble_node_hosts[$i]}
                 local_ip=$(rubble_node_internal_ip "$i")
                 next_ip=$(rubble_node_internal_ip "$j")
-                env_cmd=$(remote_rubble_env "$local_ip")
+                env_cmd=$(remote_rubble_env "$local_ip" "$i")
                 if ! ssh_root_retry "$ip" "cd ${RUBBLE_REMOTE_SOURCE_ROOT}/rocksdb/rubble; ${env_cmd} bash setup-nvmeof.sh host ${next_ip} ${nvme_id} ${rf} ${shard_num} ${log}"; then
                     echo "Failed to set up NVMe-oF host ${ip} -> ${next_ip}" >&2
                     exit 1

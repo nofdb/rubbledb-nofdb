@@ -14,6 +14,7 @@
 #include <string.h>
 #include <shared_mutex>
 #include <limits>
+#include <set>
 #include "util/coding.h"
 
 static volatile std::atomic<uint64_t> flushed_mem{0};
@@ -233,6 +234,18 @@ Status RubbleKvServiceImpl::DoOp(ServerContext* context,
         continue;
       }
 
+      if (IsMemtableBoundary(request)) {
+        ApplyMemtableBoundary(request->sealed_mem_id(),
+                              request->sealed_mem_op_count(),
+                              request->next_mem_id());
+        if (forwarder != nullptr) {
+          forwarder->Forward(*request);
+        }
+        delete request;
+        delete reply;
+        continue;
+      }
+
       // RUBBLE_LOG_INFO(logger_ , "[Request] Got %u\n", static_cast<uint32_t>(request->id()));
       // printf("[Request] Got %u\n", static_cast<uint32_t>(request->id()));
       HandleOp(request, reply, forwarder, reply_client, op_buffer);
@@ -303,6 +316,94 @@ void RubbleKvServiceImpl::CleanBufferedOps(Forwarder* forwarder,
 
 uint64_t RubbleKvServiceImpl::get_mem_id() {
   return default_cf_->mem()->GetID();
+}
+
+bool RubbleKvServiceImpl::IsMemtableBoundary(const Op* op) {
+  return op->op_kind() == rubble::OP_MEMTABLE_BOUNDARY;
+}
+
+void RubbleKvServiceImpl::ApplyMemtableBoundary(uint64_t sealed_mem_id,
+                                                uint64_t sealed_mem_op_count,
+                                                uint64_t next_mem_id) {
+  if (!is_rubble_ || is_head_) {
+    return;
+  }
+
+  if (sealed_mem_id == 0 || sealed_mem_op_count == 0 ||
+      next_mem_id != sealed_mem_id + 1) {
+    std::cerr << "[Rubble handoff] invalid memtable boundary"
+              << " sealed_mem_id=" << sealed_mem_id
+              << " sealed_mem_op_count=" << sealed_mem_op_count
+              << " next_mem_id=" << next_mem_id << std::endl;
+    assert(false);
+  }
+
+  uint64_t idx = sealed_mem_id % G_MEM_ARR_LEN;
+  uint64_t old_id = rocksdb::g_mem_id_arr[idx];
+  uint64_t old_count = rocksdb::g_mem_op_cnt_arr[idx];
+  if (old_id == sealed_mem_id && old_count != 0 &&
+      old_count != sealed_mem_op_count) {
+    std::cerr << "[Rubble handoff] conflicting memtable boundary for mem "
+              << sealed_mem_id << ": old_count=" << old_count
+              << " new_count=" << sealed_mem_op_count << std::endl;
+    assert(false);
+  }
+
+  rocksdb::g_mem_op_cnt_arr[idx] = sealed_mem_op_count;
+  rocksdb::g_mem_id_arr[idx] = sealed_mem_id;
+
+  rocksdb::MemTable* mem = default_cf_->mem();
+  if (mem->GetID() == sealed_mem_id) {
+    uint64_t current_target = mem->num_target_op();
+    if (current_target != 0 && current_target != sealed_mem_op_count) {
+      std::cerr << "[Rubble handoff] conflicting target op count for active mem "
+                << sealed_mem_id << ": old_target=" << current_target
+                << " new_target=" << sealed_mem_op_count << std::endl;
+      assert(false);
+    }
+    mem->set_num_target_op(sealed_mem_op_count);
+  }
+
+  {
+    std::lock_guard<std::mutex> memtable_ready_lk{*db_options_->memtable_ready_mu};
+    db_options_->memtable_ready_cv->notify_all();
+  }
+  {
+    std::lock_guard<std::mutex> op_buffer_lk{*db_options_->op_buffer_mu};
+    db_options_->op_buffer_cv->notify_all();
+  }
+}
+
+void RubbleKvServiceImpl::ForwardMemtableBoundaries(const Op* op,
+                                                    Forwarder* forwarder) {
+  if (!is_rubble_ || !is_head_ || forwarder == nullptr) {
+    return;
+  }
+
+  std::set<uint64_t> forwarded;
+  for (int i = 0; i < op->ops_size(); i++) {
+    const SingleOp& single_op = op->ops(i);
+    if (single_op.mem_op_cnt() == 0 || single_op.target_mem_id() == 0) {
+      continue;
+    }
+
+    uint64_t next_mem_id = single_op.target_mem_id();
+    uint64_t sealed_mem_id = next_mem_id - 1;
+    if (!forwarded.insert(sealed_mem_id).second) {
+      continue;
+    }
+
+    Op boundary;
+    boundary.set_op_kind(rubble::OP_MEMTABLE_BOUNDARY);
+    boundary.set_shard_idx(op->shard_idx());
+    boundary.set_client_idx(op->client_idx());
+    boundary.set_time(op->time());
+    boundary.set_id(op->id());
+    boundary.set_sealed_mem_id(sealed_mem_id);
+    boundary.set_sealed_mem_op_count(single_op.mem_op_cnt());
+    boundary.set_next_mem_id(next_mem_id);
+    forwarder->Forward(boundary);
+  }
 }
 
 bool RubbleKvServiceImpl::is_ooo_write(SingleOp* singleOp) {
@@ -399,14 +500,7 @@ void RubbleKvServiceImpl::HandleOp(Op* op, OpReply* reply,
         uint64_t target_op_cnt = singleOp->mem_op_cnt();
         // std::cout << "received mem_op_cnt for mem " << switched_mem << " target_op_cnt " << target_op_cnt << std::endl;
 
-        rocksdb::g_mem_op_cnt_arr[switched_mem % G_MEM_ARR_LEN] = target_op_cnt;
-        rocksdb::g_mem_id_arr[switched_mem % G_MEM_ARR_LEN] = switched_mem;
-        rocksdb::MemTable* mem = default_cf_->mem();
-
-        if (mem->GetID() == switched_mem) {
-          // std::cout << "set " << mem->GetID() << " 's target_op to " << target_op_cnt << std::endl;
-          mem->set_num_target_op(target_op_cnt);
-        }
+        ApplyMemtableBoundary(switched_mem, target_op_cnt, target_mem);
       }
 
       (*op_buffer)[id].emplace(singleOp);
@@ -684,6 +778,7 @@ void RubbleKvServiceImpl::PostProcessing(SingleOp* singleOp, Forwarder* forwarde
     //     request->set_has_edits(false);
     //   }
     // }
+    ForwardMemtableBoundaries(request, forwarder);
     forwarder->Forward(*request);
     // OpReply forward_reply;
     // forwarder->ReadReply(&forward_reply);
@@ -727,6 +822,13 @@ Status RubbleKvServiceImpl::Sync(ServerContext* context,
       } else {
         // std::cout << "[Sync] primary: received deleted slots from tail, args: " << args << std::endl;
         json sync_json = json::parse(args);
+        if (!sync_json.contains("DeletedSlots") ||
+            !sync_json["DeletedSlots"].is_array()) {
+          std::cerr << "[Sync] primary ignores malformed sync reply: "
+                    << args << std::endl;
+          continue;
+        }
+
         std::set<uint64_t> tail_deleted_files;
         for (const auto& j : sync_json["DeletedSlots"]) {
           int slot = j.get<int>();
@@ -735,6 +837,9 @@ Status RubbleKvServiceImpl::Sync(ServerContext* context,
           // std::cout << "apply delete from dowmstream, delete file: " << filenumber << " slot: "
           //     << slot << std::endl; 
           tail_deleted_files.insert(filenumber);
+        }
+        if (tail_deleted_files.empty()) {
+          continue;
         }
         db_options_->sst_bit_map->FreeSlot(tail_deleted_files, rid, true);
       }
@@ -802,6 +907,15 @@ void RubbleKvServiceImpl::HandleSyncRequest(const SyncRequest* request,
 
 bool RubbleKvServiceImpl::IsReady(const rocksdb::VersionEdit& edit) {
   if (edit.IsFlush()) {
+    if (!edit.mem_ids.empty()) {
+      uint64_t cur_mem_id = get_mem_id();
+      for (uint64_t mem_id : edit.mem_ids) {
+        if (cur_mem_id <= mem_id || !HasImmutableMemTable(mem_id)) {
+          return false;
+        }
+      }
+      return true;
+    }
     bool ready = flushed_mem.load() + edit.GetBatchCount() < get_mem_id();
     // std::cout << "[IsReady] flushed_mem " << flushed_mem.load()
     //           << " batch_count " << edit.GetBatchCount()
@@ -812,6 +926,16 @@ bool RubbleKvServiceImpl::IsReady(const rocksdb::VersionEdit& edit) {
   } else {
     return true;
   }
+}
+
+bool RubbleKvServiceImpl::HasImmutableMemTable(uint64_t mem_id) {
+  rocksdb::MemTableListVersion* current = default_cf_->imm()->current();
+  for (rocksdb::MemTable* mem : current->GetMemlist()) {
+    if (mem->GetID() == mem_id) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool RubbleKvServiceImpl::IsTermination(Op* op) {
@@ -856,10 +980,14 @@ std::string RubbleKvServiceImpl::ApplyVersionEdits(const std::string& args) {
     bool is_flush = false;
     bool is_trivial_move = false;
     int batch_count = 0;
+    std::vector<uint64_t> mem_ids;
 
     if (j_args.contains("IsFlush")) {
       assert(j_args["IsFlush"].get<bool>());
       batch_count = j_args["BatchCount"].get<int>();
+      if (j_args.contains("MemIds")) {
+        mem_ids = j_args["MemIds"].get<std::vector<uint64_t>>();
+      }
       is_flush = true;
     }
 
@@ -880,6 +1008,7 @@ std::string RubbleKvServiceImpl::ApplyVersionEdits(const std::string& args) {
       // RUBBLE_LOG_INFO(logger_, "Got a new edit %s ", edit.DebugString().c_str());
       if (is_flush) {
         edit.SetBatchCount(batch_count);
+        edit.mem_ids = mem_ids;
       } else if(is_trivial_move) {
         edit.MarkTrivialMove();
       }
@@ -909,10 +1038,14 @@ void RubbleKvServiceImpl::BufferVersionEdits(const std::string& args) {
     bool is_flush = false;
     bool is_trivial_move = false;
     int batch_count = 0;
+    std::vector<uint64_t> mem_ids;
 
     if (j_args.contains("IsFlush")) {
       assert(j_args["IsFlush"].get<bool>());
       batch_count = j_args["BatchCount"].get<int>();
+      if (j_args.contains("MemIds")) {
+        mem_ids = j_args["MemIds"].get<std::vector<uint64_t>>();
+      }
       is_flush = true;
     }
 
@@ -930,6 +1063,7 @@ void RubbleKvServiceImpl::BufferVersionEdits(const std::string& args) {
       auto edit = ParseJsonStringToVersionEdit(j_edit);
       if (is_flush) {
         edit.SetBatchCount(batch_count);
+        edit.mem_ids = mem_ids;
       } else if(is_trivial_move) {
         edit.MarkTrivialMove();
       }
@@ -961,13 +1095,11 @@ void RubbleKvServiceImpl::VersionEditsExecutor() {
     std::unique_lock<std::mutex> version_edit_lk{*db_options_->version_edit_mu};
     int count = cached_edits_.count(expected);
     if (count == 0) {
-      // std::cout << "[version edits] wait for version edit " << expected << " to be cached" << std::endl;
       db_options_->expected_edit_cv->wait(version_edit_lk, [&] {
         count = cached_edits_.count(expected);
         return count > 0;
       });
       assert(count == 1);
-      // std::cout << "[version edits] version edit " << expected << " gets cached!" << std::endl;
     }
     
     auto pair = cached_edits_.find(expected)->second;
@@ -977,12 +1109,9 @@ void RubbleKvServiceImpl::VersionEditsExecutor() {
 
     std::unique_lock<std::mutex> memtable_ready_lk{*db_options_->memtable_ready_mu};
     if (!IsReady(edit)) {
-      // std::cout << "[version edits] wait for version edit " << edit.GetEditNumber() << " to be ready" << std::endl;
       db_options_->memtable_ready_cv->wait(memtable_ready_lk, [&] {
         return IsReady(edit);
       });
-      
-      // std::cout << "[version edits] version edit " << edit.GetEditNumber() << " becomes ready!" << std::endl;
     }
     memtable_ready_lk.unlock();
     std::vector<rocksdb::VersionEdit> edits;
@@ -990,13 +1119,19 @@ void RubbleKvServiceImpl::VersionEditsExecutor() {
 
     cached_edits_remove(expected);
 
-    rocksdb::InstrumentedMutexLock l(mu_);
-    ApplyOneVersionEdit(edits);
+    bool has_deleted_slots = false;
+    std::string sync_reply;
+    {
+      rocksdb::InstrumentedMutexLock l(mu_);
+      ApplyOneVersionEdit(edits);
+      sync_reply = SetSyncReplyMessage(&has_deleted_slots);
+    }
     edits.clear();
 
-    auto sync_client = rocksdb::GetPrimarySyncClient(db_options_);
-    std::string sync_reply = SetSyncReplyMessage();
-    sync_client->Sync(sync_reply, db_options_->rid);
+    if (has_deleted_slots) {
+      auto sync_client = rocksdb::GetPrimarySyncClient(db_options_);
+      sync_client->Sync(sync_reply, db_options_->rid);
+    }
    }
 }
 
@@ -1110,60 +1245,87 @@ std::string RubbleKvServiceImpl::ApplyOneVersionEdit(std::vector<rocksdb::Versio
       // creating a new verion after we applied the edit
       imm->InstallNewVersion();
 
-      // All the later memtables that have the same filenum
-      // are part of the same batch. They can be committed now.
-      uint64_t mem_id = 1;  // how many memtables have been flushed.
+      std::vector<uint64_t> flush_mem_ids;
+      for (const auto& edit : edits) {
+        flush_mem_ids.insert(flush_mem_ids.end(), edit.mem_ids.begin(),
+                             edit.mem_ids.end());
+      }
       
-      rocksdb::autovector<rocksdb::MemTable*> to_delete;
       if(s.ok() && !default_cf_->IsDropped()){
 
         rocksdb::SuperVersion* sv = default_cf_->GetSuperVersion();
         rocksdb::MemTableListVersion* current = imm->current();
-        // assert(imm->current()->GetMemlist().size() >= batch_count_) ? 
-        // This is not always the case, sometimes secondary has only one immutable memtable in the list, say ID 89,
-        // while the primary has 2 immutable memtables, say 89 and 90, with a more latest one,
-        // so should set the number_of_immutable_memtable_to_delete to be the minimum of batch count and immutable memlist size
         int imm_size = (int)current->GetMemlist().size();
-        int num_of_imm_to_delete = std::min(batch_count, imm_size);
         RUBBLE_LOG_INFO(logger_ , "memlist size : %d, batch count : %d \n", imm_size ,  batch_count);
-        assert(num_of_imm_to_delete == batch_count);
-        // std::cout << "[ApplyOneVersionEdit] flushed_mem " << flushed_mem.load() << " add " << num_of_imm_to_delete << std::endl;
-        flushed_mem.fetch_add(num_of_imm_to_delete);
-        // fprintf(stdout, "memlist size : %d, bacth count : %d ,num_of_imms_to_delete : %d \n", imm_size ,batch_count, num_of_imm_to_delete);
-        int i = 0;
-        while(num_of_imm_to_delete -- > 0) {
-          rocksdb::MemTable* m = current->GetMemlist().back();
-          m->SetFlushCompleted(true);
 
-          auto& edit = edit_list[i];
-          auto& new_files = edit->GetNewFiles();
-          m->SetFileNumber(new_files[0].second.fd.GetNumber()); 
-          if(edit->GetBatchCount() == 1) {
-            i++;
+        int num_of_imm_to_delete = 0;
+        if (!flush_mem_ids.empty()) {
+          assert(static_cast<int>(flush_mem_ids.size()) == batch_count);
+          for (size_t i = 0; i < flush_mem_ids.size(); i++) {
+            uint64_t target_mem_id = flush_mem_ids[i];
+            rocksdb::MemTable* m = nullptr;
+            for (rocksdb::MemTable* candidate : current->GetMemlist()) {
+              if (candidate->GetID() == target_mem_id) {
+                m = candidate;
+                break;
+              }
+            }
+            if (m == nullptr) {
+              std::cerr << "[Rubble apply] missing immutable memtable "
+                        << target_mem_id << " for flush edit "
+                        << first_edit.GetEditNumber() << std::endl;
+              assert(false);
+            }
+
+            m->SetFlushCompleted(true);
+
+            auto& edit = edit_list[std::min(i, edit_list.size() - 1)];
+            auto& new_files = edit->GetNewFiles();
+            assert(!new_files.empty());
+            m->SetFileNumber(new_files[0].second.fd.GetNumber());
+
+            RUBBLE_LOG_INFO(logger_,
+                          "[%s] Level-0 commit table #%lu : memtable #%lu done",
+                          default_cf_->GetName().c_str(), m->GetFileNumber(), target_mem_id);
+
+            assert(m->GetFileNumber() > 0);
+            mu_->AssertHeld();
+            current->Remove(m, sv->GetToDelete());
+            num_of_imm_to_delete++;
           }
-          
-          RUBBLE_LOG_INFO(logger_,
-                        "[%s] Level-0 commit table #%lu : memtable #%lu done",
-                        default_cf_->GetName().c_str(), m->GetFileNumber(), mem_id);
+        } else {
+          // Compatibility fallback for old flush edits without explicit MemIds.
+          num_of_imm_to_delete = std::min(batch_count, imm_size);
+          assert(num_of_imm_to_delete == batch_count);
+          int i = 0;
+          while(num_of_imm_to_delete -- > 0) {
+            rocksdb::MemTable* m = current->GetMemlist().back();
+            m->SetFlushCompleted(true);
 
-          assert(m->GetFileNumber() > 0);
-          /* drop the corresponding immutable memtable in the list if version edit corresponds to a flush */
-          // according the code comment in the MemTableList class : "The memtables are flushed to L0 as soon as possible and in any order." 
-          // as far as I observe, it's always the back of the imm memlist gets flushed first, which is the earliest memtable
-          // so here we always drop the memtable in the back of the list
-          mu_->AssertHeld();
-          current->RemoveLast(sv->GetToDelete());
-          // std::cout << "[rubble] imm ";
-          // for (rocksdb::MemTable* m : current->GetMemlist()) {
-          //   std::cout << m->GetID() << " ";
-          // }
-          // std::cout << std::endl;
+            auto& edit = edit_list[i];
+            auto& new_files = edit->GetNewFiles();
+            assert(!new_files.empty());
+            m->SetFileNumber(new_files[0].second.fd.GetNumber());
+            if(edit->GetBatchCount() == 1) {
+              i++;
+            }
 
-          imm->SetNumFlushNotStarted(current->GetMemlist().size());
-          imm->UpdateCachedValuesFromMemTableListVersion();
-          imm->ResetTrimHistoryNeeded();
-          ++mem_id;
+            RUBBLE_LOG_INFO(logger_,
+                          "[%s] Level-0 commit table #%lu : memtable #%lu done",
+                          default_cf_->GetName().c_str(), m->GetFileNumber(), m->GetID());
+
+            assert(m->GetFileNumber() > 0);
+            mu_->AssertHeld();
+            current->RemoveLast(sv->GetToDelete());
+          }
+          num_of_imm_to_delete = batch_count;
         }
+
+        flushed_mem.fetch_add(num_of_imm_to_delete);
+
+        imm->SetNumFlushNotStarted(current->GetMemlist().size());
+        imm->UpdateCachedValuesFromMemTableListVersion();
+        imm->ResetTrimHistoryNeeded();
       } else {
         //TODO : Commit Failed For Some reason, need to reset state
         // std::cout << "[Secondary] Flush logAndApply Failed : " << s.ToString() << std::endl;
@@ -1463,11 +1625,14 @@ rocksdb::IOStatus RubbleKvServiceImpl::DeleteSstFiles(const rocksdb::VersionEdit
     return ios;
 }
 
-std::string RubbleKvServiceImpl::SetSyncReplyMessage() {
+std::string RubbleKvServiceImpl::SetSyncReplyMessage(bool* has_deleted_slots) {
   json j_reply;
   json deleted_slots_json = json::array();
 
   std::lock_guard<std::mutex> lk{deleted_slots_mu_};
+  if (has_deleted_slots != nullptr) {
+    *has_deleted_slots = !deleted_slots_.empty();
+  }
   for (const auto slot : deleted_slots_) {
     deleted_slots_json.push_back(slot);
   }

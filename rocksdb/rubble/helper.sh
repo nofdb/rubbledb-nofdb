@@ -1,7 +1,7 @@
 #!/bin/bash
 
-RUBBLE_DATA_DEVICE="${RUBBLE_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-/dev/nvme1n1}}"
-RUBBLE_APPROVED_DATA_DEVICE="${RUBBLE_APPROVED_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-/dev/nvme1n1}}"
+RUBBLE_DATA_DEVICE="${RUBBLE_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-}}"
+RUBBLE_APPROVED_DATA_DEVICE="${RUBBLE_APPROVED_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-}}"
 RUBBLE_CLIENT_IP="${RUBBLE_CLIENT_IP:-10.10.1.1}"
 
 device_partition() {
@@ -19,10 +19,120 @@ assert_approved_data_device() {
     local dev="${1:-$RUBBLE_DATA_DEVICE}"
     local approved="${2:-$RUBBLE_APPROVED_DATA_DEVICE}"
 
+    if [[ -z "$dev" || "$dev" == "per-node" || "$dev" != /dev/* ]]; then
+        echo "Refusing to use non-concrete RubbleDB data device: ${dev}" >&2
+        exit 1
+    fi
+    if [[ -z "$approved" || "$approved" == "per-node" || "$approved" != /dev/* ]]; then
+        echo "Refusing to use non-concrete RubbleDB approved data device: ${approved}" >&2
+        exit 1
+    fi
     if [ "$dev" != "$approved" ]; then
         echo "Refusing to use ${dev}; approved RubbleDB data device is ${approved}" >&2
         exit 1
     fi
+}
+
+cleanup_stale_nvmeof_targets() {
+    local nvmet_root=/sys/kernel/config/nvmet
+    local port
+    local subsystem_link
+    local subsys
+    local ns
+
+    [ -d "$nvmet_root" ] || return 0
+
+    for port in "$nvmet_root"/ports/*; do
+        [ -d "$port" ] || continue
+        for subsystem_link in "$port"/subsystems/*; do
+            [ -e "$subsystem_link" ] || continue
+            rm -f "$subsystem_link" || true
+        done
+        rmdir "$port" 2>/dev/null || true
+    done
+
+    for subsys in "$nvmet_root"/subsystems/subsystem*; do
+        [ -d "$subsys" ] || continue
+        for ns in "$subsys"/namespaces/*; do
+            [ -d "$ns" ] || continue
+            echo 0 > "$ns/enable" 2>/dev/null || true
+            rmdir "$ns" 2>/dev/null || true
+        done
+        rmdir "$subsys" 2>/dev/null || true
+    done
+}
+
+rubble_run_with_timeout() {
+    local seconds=$1
+    shift
+
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 2 "$seconds" "$@"
+    else
+        "$@"
+    fi
+}
+
+rubble_lazy_unmount_remote_sst_mounts() {
+    local mountpoint
+
+    for mountpoint in /mnt/remote-sst/node-*; do
+        [ -e "$mountpoint" ] || continue
+        if findmnt -rn --mountpoint "$mountpoint" >/dev/null 2>&1; then
+            rubble_run_with_timeout 5 umount -l "$mountpoint" >/dev/null 2>&1 || true
+        fi
+    done
+}
+
+rubble_list_stale_nvmeof_subsystems() {
+    {
+        nvme list-subsys 2>/dev/null | sed -n 's/.*NQN=\(subsystem[0-9][0-9]*\).*/\1/p'
+        local ctrl
+        local nqn
+        for ctrl in /sys/class/nvme/nvme*; do
+            [ -f "$ctrl/subsysnqn" ] || continue
+            nqn=$(cat "$ctrl/subsysnqn" 2>/dev/null || true)
+            [[ "$nqn" =~ ^subsystem[0-9]+$ ]] || continue
+            printf '%s\n' "$nqn"
+        done
+    } | sort -u
+}
+
+rubble_delete_stale_nvmeof_controllers() {
+    local wanted_subsys=${1:-}
+    local ctrl
+    local nqn
+
+    for ctrl in /sys/class/nvme/nvme*; do
+        [ -f "$ctrl/subsysnqn" ] || continue
+        nqn=$(cat "$ctrl/subsysnqn" 2>/dev/null || true)
+        [[ "$nqn" =~ ^subsystem[0-9]+$ ]] || continue
+        if [ -n "$wanted_subsys" ] && [ "$nqn" != "$wanted_subsys" ]; then
+            continue
+        fi
+        [ -w "$ctrl/delete" ] || continue
+        echo 1 > "$ctrl/delete" 2>/dev/null || true
+    done
+}
+
+rubble_disconnect_stale_nvmeof_hosts() {
+    local subsys
+
+    while read -r subsys; do
+        [ -n "$subsys" ] || continue
+        rubble_delete_stale_nvmeof_controllers "$subsys"
+        rubble_run_with_timeout 5 nvme disconnect -n "$subsys" >/dev/null 2>&1 || true
+    done < <(rubble_list_stale_nvmeof_subsystems)
+
+    rubble_delete_stale_nvmeof_controllers
+    rubble_run_with_timeout 5 udevadm settle >/dev/null 2>&1 || true
+    rubble_lazy_unmount_remote_sst_mounts
+
+    while read -r subsys; do
+        [ -n "$subsys" ] || continue
+        rubble_delete_stale_nvmeof_controllers "$subsys"
+        rubble_run_with_timeout 5 nvme disconnect -n "$subsys" >/dev/null 2>&1 || true
+    done < <(rubble_list_stale_nvmeof_subsystems)
 }
 
 # Parameter:

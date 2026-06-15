@@ -9,7 +9,7 @@ else
     source /root/helper.sh
 fi
 
-nvme_dev="${RUBBLE_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-/dev/nvme1n1}}"
+nvme_dev="${RUBBLE_DATA_DEVICE:-${NOFDB_EVAL_DATA_DEVICE:-}}"
 DATA_PATH="${RUBBLE_DATA_PATH:-/mnt/data}"
 SST_PATH="${RUBBLE_SST_PATH:-/mnt/sst}"
 RUBBLE_TARGET_FILE_SIZE_BASE="${RUBBLE_TARGET_FILE_SIZE_BASE:-67108864}"

@@ -261,6 +261,11 @@ public class Replicator {
 
         @Override
         public void onNext(OpReply reply) {
+          if (reply.getRepliesCount() == 0) {
+            LOGGER.error("Empty RubbleDB reply from tail: shard={} client={}",
+                reply.getShardIdx(), reply.getClientIdx());
+            return;
+          }
           if (shardIdx == -1) {
             shardIdx   = reply.getShardIdx();
             clientIdx  = reply.getClientIdx();
@@ -272,7 +277,19 @@ public class Replicator {
           assert(clientIdx == reply.getClientIdx());
           assert(isWrite   == (reply.getReplies(0).getType() != OpType.GET &&
             reply.getReplies(0).getType() != OpType.SCAN));
-          observerMap[shardIdx][clientIdx][isWriteInt].onNext(reply);
+          StreamObserver<OpReply> observer = observerMap[shardIdx][clientIdx][isWriteInt];
+          if (observer == null) {
+            LOGGER.error("Missing RubbleDB reply observer: shard={} client={} write={} replies={}",
+                shardIdx, clientIdx, isWrite, reply.getRepliesCount());
+            return;
+          }
+          try {
+            observer.onNext(reply);
+          } catch (RuntimeException e) {
+            LOGGER.error("Failed to forward RubbleDB reply: shard={} client={} write={} replies={}",
+                shardIdx, clientIdx, isWrite, reply.getRepliesCount(), e);
+            throw e;
+          }
         }
 
         @Override

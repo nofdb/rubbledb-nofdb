@@ -219,12 +219,18 @@ rocksdb::DB* GetDBInstance(const string& db_path, const string& sst_dir,
        std::cout << "sst pool dir: " << db_options.sst_pool_dir << std::endl;
    }
    
-   uint64_t target_size = 10000000000;
-   db_options.db_paths.emplace_back(rocksdb::DbPath(sst_dir, 10000000000));
-   
-   rocksdb::ColumnFamilyOptions cf_options = loaded_cf_descs[0].options;
+	   uint64_t target_size = 10000000000;
+	   db_options.db_paths.emplace_back(rocksdb::DbPath(sst_dir, 10000000000));
 
-   db_options.env = rocksdb::Env::Default();
+	   rocksdb::ColumnFamilyOptions cf_options = loaded_cf_descs[0].options;
+	   int target_file_size_base = NoFDBRubbleEnvInt(
+	         "RUBBLE_TARGET_FILE_SIZE_BASE",
+	         static_cast<int>(cf_options.target_file_size_base));
+	   cf_options.target_file_size_base = target_file_size_base;
+	   cf_options.write_buffer_size = NoFDBRubbleEnvInt(
+	         "RUBBLE_WRITE_BUFFER_SIZE", target_file_size_base);
+
+	   db_options.env = rocksdb::Env::Default();
    db_options.rf = rf;
    db_options.rid = rid;
 

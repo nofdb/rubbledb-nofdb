@@ -16,6 +16,15 @@ assert_approved_data_device "$RUBBLE_DATA_DEVICE"
 ./dumpfs.py "$( device_partition "$RUBBLE_DATA_DEVICE" 3 )" /mnt/sst/node-3/shard-2/ local-node3-shard2-$suffix
 
 if [ $connected = 1 ]; then
-    ./dumpfs.py /dev/nvme1n1p2 /mnt/remote-sst/node-2/shard-0/ remote-node2-shard0-$suffix
-    ./dumpfs.py /dev/nvme2n1p2 /mnt/remote-sst/node-3/shard-0/ remote-node3-shard0-$suffix
+    if [ -z "${RUBBLE_REMOTE_DUMP_DEVICES:-}" ]; then
+        echo "RUBBLE_REMOTE_DUMP_DEVICES is required when connected=1" >&2
+        exit 1
+    fi
+    read -r -a remote_dump_devices <<< "${RUBBLE_REMOTE_DUMP_DEVICES//,/ }"
+    if [ "${#remote_dump_devices[@]}" -lt 2 ]; then
+        echo "RUBBLE_REMOTE_DUMP_DEVICES must contain two remote NVMe devices" >&2
+        exit 1
+    fi
+    ./dumpfs.py "$( device_partition "${remote_dump_devices[0]}" 2 )" /mnt/remote-sst/node-2/shard-0/ remote-node2-shard0-$suffix
+    ./dumpfs.py "$( device_partition "${remote_dump_devices[1]}" 2 )" /mnt/remote-sst/node-3/shard-0/ remote-node3-shard0-$suffix
 fi
