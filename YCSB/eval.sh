@@ -25,6 +25,9 @@ RUBBLE_SST_POOL_SIZE="${RUBBLE_SST_POOL_SIZE:-4000}"
 RUBBLE_SST_SLOT_PADDING_BYTES="${RUBBLE_SST_SLOT_PADDING_BYTES:-5242880}"
 RUBBLE_SKIP_LEGACY_POSTPROCESS="${RUBBLE_SKIP_LEGACY_POSTPROCESS:-0}"
 RUBBLE_REPLY_TIMEOUT_MS="${RUBBLE_REPLY_TIMEOUT_MS:-120000}"
+RUBBLE_DIAG="${RUBBLE_DIAG:-0}"
+RUBBLE_STATUS_INTERVAL_MS="${RUBBLE_STATUS_INTERVAL_MS:-5000}"
+RUBBLE_SLOW_PUT_MS="${RUBBLE_SLOW_PUT_MS:-5000}"
 RUBBLE_CLIENT_IP="${RUBBLE_CLIENT_IP:-10.10.1.1}"
 RUBBLE_RF="${RUBBLE_RF:-${rf}}"
 if [ -z "${RUBBLE_NODE_IPS:-}" ]; then
@@ -47,6 +50,7 @@ echo -e "\033[0;32m ${phase} ${workload} ${mode} \033[0m"
 echo "[rubbledb-eval] phase=${phase} workload=${workload} mode=${mode} rf=${rf} shard_num=${shard_num} client_num=${client_num} rate=${rate}"
 echo "[rubbledb-eval] recordcount=${RUBBLE_YCSB_RECORD_COUNT:-workload_default} operationcount=${RUBBLE_YCSB_OPERATION_COUNT:-workload_default} reply_timeout_ms=${RUBBLE_REPLY_TIMEOUT_MS}"
 echo "[rubbledb-eval] recovery_enabled=${RUBBLE_RECOVERY_ENABLED:-false} client_ip=${RUBBLE_CLIENT_IP} node_ips=${RUBBLE_NODE_IPS}"
+echo "[rubbledb-eval] diag=${RUBBLE_DIAG} status_interval_ms=${RUBBLE_STATUS_INTERVAL_MS} slow_put_ms=${RUBBLE_SLOW_PUT_MS}"
 
 replicator_port=50040
 shard_port=50050
@@ -71,7 +75,7 @@ rubble_server_ip()
 rubble_remote_env()
 {
     local local_ip=$1
-    printf 'env RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_LOCAL_IP=%q RUBBLE_REPLICATOR_ADDR=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q ' \
+    printf 'env RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_LOCAL_IP=%q RUBBLE_REPLICATOR_ADDR=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q RUBBLE_DIAG=%q RUBBLE_STATUS_INTERVAL_MS=%q RUBBLE_SLOW_PUT_MS=%q ' \
         "$RUBBLE_CLIENT_IP" \
         "$RUBBLE_NODE_IPS" \
         "$RUBBLE_RF" \
@@ -80,7 +84,10 @@ rubble_remote_env()
         "$RUBBLE_TARGET_FILE_SIZE_BASE" \
         "$RUBBLE_MAX_NUM_MEMS_IN_FLUSH" \
         "$RUBBLE_SST_POOL_SIZE" \
-        "$RUBBLE_SST_SLOT_PADDING_BYTES"
+        "$RUBBLE_SST_SLOT_PADDING_BYTES" \
+        "$RUBBLE_DIAG" \
+        "$RUBBLE_STATUS_INTERVAL_MS" \
+        "$RUBBLE_SLOW_PUT_MS"
 }
 
 ssh_with_retry()

@@ -7,6 +7,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include <cinttypes>
+#include <mutex>
 
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
@@ -1874,6 +1875,7 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context) {
   // std::cout << "[rocksdb] switch to memtable " << new_mem->GetID() << std::endl;
 
   if (immutable_db_options_.is_rubble && immutable_db_options_.is_primary) {
+    std::lock_guard<std::mutex> lk{g_mem_op_cnt_mtx};
     assert(g_mem_op_cnt == 0);
     assert(g_mem_id == 0);
     g_mem_op_cnt = num_operations;
@@ -1883,6 +1885,7 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context) {
   if (immutable_db_options_.is_rubble && !immutable_db_options_.is_primary) {
     uint64_t mem_id = cfd->mem()->GetID();
     uint64_t idx = mem_id % G_MEM_ARR_LEN;
+    std::lock_guard<std::mutex> lk{g_mem_op_cnt_mtx};
     if (g_mem_id_arr[idx] == mem_id) {
       cfd->mem()->set_num_target_op(g_mem_op_cnt_arr[idx]);
     }

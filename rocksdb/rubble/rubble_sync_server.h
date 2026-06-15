@@ -11,6 +11,7 @@
 #include <map>
 #include <thread>
 #include <mutex>
+#include <atomic>
 
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/health_check_service_interface.h>
@@ -52,6 +53,8 @@ using std::chrono::high_resolution_clock;
 
 // This service is serving DoOp and Sync both synchronously
 class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
+  friend void PrintStatus(RubbleKvServiceImpl* srv);
+
   public:
     explicit RubbleKvServiceImpl(rocksdb::DB* db);
 
@@ -281,6 +284,14 @@ class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
     std::thread status_thread_;
     std::map< std::thread::id, std::map< uint64_t, std::queue<SingleOp*> >* > buffers_;
     std::mutex secondary_write_mu_;
+    std::atomic<uint64_t> secondary_put_next_seq_{0};
+    std::atomic<uint64_t> secondary_put_active_seq_{0};
+    std::atomic<uint64_t> secondary_put_start_ms_{0};
+    std::atomic<uint64_t> secondary_put_mem_id_{0};
+    std::atomic<uint64_t> secondary_put_mem_ops_{0};
+    std::atomic<uint64_t> secondary_put_mem_target_{0};
+    std::atomic<uint64_t> secondary_put_guard_wait_start_ms_{0};
+    std::atomic<uint64_t> secondary_put_guard_waiters_{0};
     std::mutex deleted_slots_mu_;
     std::unordered_set<int> deleted_slots_;
 };

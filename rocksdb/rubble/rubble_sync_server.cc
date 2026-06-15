@@ -15,6 +15,7 @@
 #include <shared_mutex>
 #include <limits>
 #include <set>
+#include <sstream>
 #include "util/coding.h"
 
 static volatile std::atomic<uint64_t> flushed_mem{0};
@@ -31,6 +32,30 @@ static std::map<uint64_t, uint64_t> primary_op_cnt_map;
 #define BATCH_SIZE 1000
 
 namespace {
+
+bool RubbleDiagEnabled() {
+  const char* value = std::getenv("RUBBLE_DIAG");
+  return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+uint64_t RubbleEnvU64(const char* name, uint64_t default_value) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || value[0] == '\0') {
+    return default_value;
+  }
+  char* end = nullptr;
+  unsigned long long parsed = std::strtoull(value, &end, 10);
+  if (end == value || (end != nullptr && *end != '\0')) {
+    return default_value;
+  }
+  return static_cast<uint64_t>(parsed);
+}
+
+uint64_t RubbleNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 
 int SstSlotSizeClass(uint64_t file_size, uint64_t target_file_size_base,
                      uint64_t sst_pad_len) {
@@ -50,26 +75,77 @@ int SstSlotSizeClass(uint64_t file_size, uint64_t target_file_size_base,
 }  // namespace
 
 void PrintStatus(RubbleKvServiceImpl *srv) {
-  return;
+  if (!RubbleDiagEnabled()) {
+    return;
+  }
+  uint64_t interval_ms = RubbleEnvU64("RUBBLE_STATUS_INTERVAL_MS", 5000);
+  if (interval_ms == 0) {
+    interval_ms = 5000;
+  }
   uint64_t r_now = 0, r_old = srv->r_op_counter_.load();
   uint64_t w_now = 0, w_old = srv->w_op_counter_.load();
   while (true) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5000));
-    time_t t = time(0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
     r_now = srv->r_op_counter_.load();
     w_now = srv->w_op_counter_.load();
-    int mem_num = srv->GetCFD()->imm()->current()->GetMemlist().size();
+    auto* cfd = srv->GetCFD();
+    auto* mem = cfd->mem();
+    auto mem_list = cfd->imm()->current()->GetMemlist();
+    int mem_num = mem_list.size();
     size_t queued_op = srv->QueuedOpNum();
     size_t queued_edit = srv->QueuedEditNum();
-    uint64_t mem_id = srv->GetCFD()->mem()->GetID();
-    uint64_t num_entries = srv->GetCFD()->mem()->num_entries();
-    uint64_t ops = srv->GetCFD()->mem()->num_operations();
-    uint64_t data_size = srv->GetCFD()->mem()->get_data_size();
-    std::cout << "[READ] " << r_now << " op " << (r_now- r_old) << " op/s "
-              << "[WRITE] " << w_now << " op " << (w_now- w_old) << " op/s "
-              << "mem_num " << mem_num << " queued_op " << queued_op << " queued_edit " << queued_edit
-              << " mem_id " << mem_id << " entries " << num_entries << " ops " << ops << " data " << data_size << " "
-              << ctime(&t);
+    uint64_t mem_id = mem->GetID();
+    uint64_t num_entries = mem->num_entries();
+    uint64_t ops = mem->num_operations();
+    uint64_t target = mem->num_target_op();
+    uint64_t data_size = mem->get_data_size();
+
+    std::ostringstream imm;
+    bool first = true;
+    for (auto* imm_mem : mem_list) {
+      if (!first) {
+        imm << ",";
+      }
+      first = false;
+      imm << imm_mem->GetID()
+          << ":ops=" << imm_mem->num_operations()
+          << "/target=" << imm_mem->num_target_op()
+          << "/bytes=" << imm_mem->get_data_size();
+    }
+
+    uint64_t now_ms = RubbleNowMs();
+    uint64_t active_seq = srv->secondary_put_active_seq_.load();
+    uint64_t put_start_ms = srv->secondary_put_start_ms_.load();
+    uint64_t guard_wait_start_ms = srv->secondary_put_guard_wait_start_ms_.load();
+    uint64_t guard_waiters = srv->secondary_put_guard_waiters_.load();
+
+    std::cerr << "[Rubble diag]"
+              << " is_head=" << srv->is_head_
+              << " is_tail=" << srv->is_tail_
+              << " reads=" << r_now << "(+" << (r_now - r_old) << ")"
+              << " writes=" << w_now << "(+" << (w_now - w_old) << ")"
+              << " streams=" << num_stream.load()
+              << " active_mem=" << mem_id
+              << " active_ops=" << ops
+              << " active_target=" << target
+              << " active_entries=" << num_entries
+              << " active_bytes=" << data_size
+              << " imm_count=" << mem_num
+              << " imm=[" << imm.str() << "]"
+              << " buffer_streams=" << queued_op
+              << " queued_edits=" << queued_edit
+              << " secondary_put_seq=" << active_seq;
+    if (active_seq != 0 && put_start_ms != 0) {
+      std::cerr << " secondary_put_elapsed_ms=" << (now_ms - put_start_ms)
+                << " secondary_put_mem=" << srv->secondary_put_mem_id_.load()
+                << " secondary_put_ops=" << srv->secondary_put_mem_ops_.load()
+                << " secondary_put_target=" << srv->secondary_put_mem_target_.load();
+    }
+    if (guard_waiters != 0 && guard_wait_start_ms != 0) {
+      std::cerr << " secondary_guard_waiters=" << guard_waiters
+                << " secondary_guard_wait_ms=" << (now_ms - guard_wait_start_ms);
+    }
+    std::cerr << std::endl;
     r_old = r_now;
     w_old = w_now;
   }
@@ -138,22 +214,12 @@ rocksdb::ColumnFamilyData* RubbleKvServiceImpl::GetCFD() {
 }
 
 size_t RubbleKvServiceImpl::QueuedOpNum() {
-  size_t num = 0;
-  for (auto it = buffers_.begin();
-    it != buffers_.end(); it++) {
-      try {
-        for (auto itt = it->second->begin();
-          itt != it->second->end(); itt++) {
-            num += itt->second.size();
-          }
-      } catch (std::exception& e) {
-          std::cerr << "Exception caught : " << e.what() << std::endl;
-      }
-    }
-  return num;
+  std::lock_guard<std::mutex> lk{buffers_mu};
+  return buffers_.size();
 }
 
 size_t RubbleKvServiceImpl::QueuedEditNum() {
+  std::lock_guard<std::mutex> lk{*db_options_->version_edit_mu};
   return cached_edits_.size();
 }
 
@@ -338,19 +404,22 @@ void RubbleKvServiceImpl::ApplyMemtableBoundary(uint64_t sealed_mem_id,
     assert(false);
   }
 
-  uint64_t idx = sealed_mem_id % G_MEM_ARR_LEN;
-  uint64_t old_id = rocksdb::g_mem_id_arr[idx];
-  uint64_t old_count = rocksdb::g_mem_op_cnt_arr[idx];
-  if (old_id == sealed_mem_id && old_count != 0 &&
-      old_count != sealed_mem_op_count) {
-    std::cerr << "[Rubble handoff] conflicting memtable boundary for mem "
-              << sealed_mem_id << ": old_count=" << old_count
-              << " new_count=" << sealed_mem_op_count << std::endl;
-    assert(false);
-  }
+  {
+    std::lock_guard<std::mutex> lk{rocksdb::g_mem_op_cnt_mtx};
+    uint64_t idx = sealed_mem_id % G_MEM_ARR_LEN;
+    uint64_t old_id = rocksdb::g_mem_id_arr[idx];
+    uint64_t old_count = rocksdb::g_mem_op_cnt_arr[idx];
+    if (old_id == sealed_mem_id && old_count != 0 &&
+        old_count != sealed_mem_op_count) {
+      std::cerr << "[Rubble handoff] conflicting memtable boundary for mem "
+                << sealed_mem_id << ": old_count=" << old_count
+                << " new_count=" << sealed_mem_op_count << std::endl;
+      assert(false);
+    }
 
-  rocksdb::g_mem_op_cnt_arr[idx] = sealed_mem_op_count;
-  rocksdb::g_mem_id_arr[idx] = sealed_mem_id;
+    rocksdb::g_mem_op_cnt_arr[idx] = sealed_mem_op_count;
+    rocksdb::g_mem_id_arr[idx] = sealed_mem_id;
+  }
 
   rocksdb::MemTable* mem = default_cf_->mem();
   if (mem->GetID() == sealed_mem_id) {
@@ -590,8 +659,56 @@ rocksdb::Status RubbleKvServiceImpl::PutWithWriteGuard(
     const rocksdb::WriteOptions& options, const std::string& key,
     const std::string& value) {
   if (is_rubble_ && !is_head_) {
-    std::lock_guard<std::mutex> lk{secondary_write_mu_};
-    return db_->Put(options, key, value);
+    uint64_t slow_ms = RubbleEnvU64("RUBBLE_SLOW_PUT_MS", 5000);
+    uint64_t wait_start_ms = RubbleNowMs();
+    bool wait_logged = false;
+    while (!secondary_write_mu_.try_lock()) {
+      if (RubbleDiagEnabled()) {
+        secondary_put_guard_wait_start_ms_.store(wait_start_ms);
+        secondary_put_guard_waiters_.store(1);
+        uint64_t elapsed_ms = RubbleNowMs() - wait_start_ms;
+        if (!wait_logged && elapsed_ms >= slow_ms) {
+          wait_logged = true;
+          std::cerr << "[Rubble diag] secondary write guard wait"
+                    << " elapsed_ms=" << elapsed_ms
+                    << " active_seq=" << secondary_put_active_seq_.load()
+                    << " active_elapsed_ms="
+                    << (secondary_put_start_ms_.load() == 0
+                            ? 0
+                            : RubbleNowMs() - secondary_put_start_ms_.load())
+                    << std::endl;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::lock_guard<std::mutex> lk{secondary_write_mu_, std::adopt_lock};
+    secondary_put_guard_waiters_.store(0);
+    secondary_put_guard_wait_start_ms_.store(0);
+
+    uint64_t seq = secondary_put_next_seq_.fetch_add(1) + 1;
+    auto* mem = default_cf_->mem();
+    secondary_put_active_seq_.store(seq);
+    secondary_put_mem_id_.store(mem->GetID());
+    secondary_put_mem_ops_.store(mem->num_operations());
+    secondary_put_mem_target_.store(mem->num_target_op());
+    uint64_t put_start_ms = RubbleNowMs();
+    secondary_put_start_ms_.store(put_start_ms);
+    rocksdb::Status s = db_->Put(options, key, value);
+    uint64_t elapsed_ms = RubbleNowMs() - put_start_ms;
+    if (RubbleDiagEnabled() && elapsed_ms >= slow_ms) {
+      std::cerr << "[Rubble diag] slow secondary put"
+                << " seq=" << seq
+                << " elapsed_ms=" << elapsed_ms
+                << " start_mem=" << secondary_put_mem_id_.load()
+                << " start_ops=" << secondary_put_mem_ops_.load()
+                << " start_target=" << secondary_put_mem_target_.load()
+                << " status=" << s.ToString()
+                << " target_mem_id=" << s.get_target_mem_id()
+                << std::endl;
+    }
+    secondary_put_start_ms_.store(0);
+    secondary_put_active_seq_.store(0);
+    return s;
   }
   return db_->Put(options, key, value);
 }
@@ -678,16 +795,16 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
         assert(singleOp->target_mem_id() == 0);
         singleOp->set_target_mem_id(s.get_target_mem_id());
         // std::cout << "id: " << singleOp->target_mem_id() << std::endl;
-        if (rocksdb::g_mem_op_cnt != 0 && s.get_target_mem_id() == rocksdb::g_mem_id) {
-          rocksdb::g_mem_op_cnt_mtx.lock();
-          if (rocksdb::g_mem_op_cnt != 0 && s.get_target_mem_id() == rocksdb::g_mem_id) {
+        {
+          std::lock_guard<std::mutex> lk{rocksdb::g_mem_op_cnt_mtx};
+          if (rocksdb::g_mem_op_cnt != 0 &&
+              s.get_target_mem_id() == rocksdb::g_mem_id) {
             // std::cout << "[rubble_sync_server] set " << s.get_target_mem_id() - 1 << " 's mem_op_cnt " << rocksdb::g_mem_op_cnt << std::endl;
             singleOp->set_mem_op_cnt(rocksdb::g_mem_op_cnt);
             rocksdb::g_mem_op_cnt = 0;
             rocksdb::g_mem_id = 0;
             // std::cout << "[rubble_sync_server] set g_mem_op_cnt to 0\n";
           }
-          rocksdb::g_mem_op_cnt_mtx.unlock();
         }
       }
 
@@ -727,15 +844,15 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
         assert(singleOp->target_mem_id() == 0);
         singleOp->set_target_mem_id(s.get_target_mem_id());
         // std::cout << "id: " << singleOp->target_mem_id() << std::endl;
-        if (rocksdb::g_mem_op_cnt != 0 && s.get_target_mem_id() == rocksdb::g_mem_id) {
-          rocksdb::g_mem_op_cnt_mtx.lock();
-          if (rocksdb::g_mem_op_cnt != 0 && s.get_target_mem_id() == rocksdb::g_mem_id) {
+        {
+          std::lock_guard<std::mutex> lk{rocksdb::g_mem_op_cnt_mtx};
+          if (rocksdb::g_mem_op_cnt != 0 &&
+              s.get_target_mem_id() == rocksdb::g_mem_id) {
             // std::cout << "set " << s.get_target_mem_id() - 1 << " 's mem_op_cnt " << rocksdb::g_mem_op_cnt << std::endl;
             singleOp->set_mem_op_cnt(rocksdb::g_mem_op_cnt);
             rocksdb::g_mem_op_cnt = 0;
             rocksdb::g_mem_id = 0;
           }
-          rocksdb::g_mem_op_cnt_mtx.unlock();
         }
       }
 
