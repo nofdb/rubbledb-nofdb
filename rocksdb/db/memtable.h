@@ -301,11 +301,11 @@ class MemTable {
   }
 
   uint64_t num_target_op() const {
-    return num_target_op_;
+    return num_target_op_.load(std::memory_order_acquire);
   }
 
   void set_num_target_op(uint64_t num) {
-    num_target_op_ = num;
+    num_target_op_.store(num, std::memory_order_release);
   }
 
   // Get total number of deletes in the mem table.
@@ -562,7 +562,7 @@ class MemTable {
   std::unique_ptr<FlushJobInfo> flush_job_info_;
 #endif  // !ROCKSDB_LITE
 
-  uint64_t num_target_op_;
+  std::atomic<uint64_t> num_target_op_;
 
   const ImmutableDBOptions *db_options; 
 

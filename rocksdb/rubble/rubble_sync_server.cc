@@ -447,6 +447,24 @@ should_execute(uint64_t target_mem_id) {
   return false;
 }
 
+void RubbleKvServiceImpl::LogBufferedOpWait(uint64_t target_mem_id,
+                                            const Op* request,
+                                            size_t buffered_ops) {
+  rocksdb::MemTable* cur_mem = default_cf_->mem();
+  std::cerr << "[Rubble op_buffer wait]"
+            << " shard=" << request->shard_idx()
+            << " client=" << request->client_idx()
+            << " request_id=" << request->id()
+            << " target_mem_id=" << target_mem_id
+            << " cur_mem_id=" << cur_mem->GetID()
+            << " cur_ops=" << cur_mem->num_operations()
+            << " cur_target=" << cur_mem->num_target_op()
+            << " buffered_ops=" << buffered_ops
+            << " is_head=" << is_head_
+            << " is_tail=" << is_tail_
+            << std::endl;
+}
+
 void RubbleKvServiceImpl::HandleOp(Op* op, OpReply* reply,
                                    Forwarder* forwarder, ReplyClient* reply_client,
                                    std::map<uint64_t, std::queue<SingleOp*>>* op_buffer) {
@@ -466,7 +484,7 @@ void RubbleKvServiceImpl::HandleOp(Op* op, OpReply* reply,
     SingleOp* singleOp = op->mutable_ops(i);
     
     // track the Op or OpReply object
-    if (i == op->ops_size() - 1) {
+    if (i == ops_size - 1) {
       singleOp->set_op_ptr((uint64_t)op);
       assert((uint64_t)op == singleOp->op_ptr());
     } else {
@@ -523,9 +541,14 @@ void RubbleKvServiceImpl::HandleOp(Op* op, OpReply* reply,
     auto it = op_buffer->begin();
     std::unique_lock<std::mutex> lk{*db_options_->op_buffer_mu};
     if (!should_execute(it->first)) {
-      db_options_->op_buffer_cv->wait(lk, [&] {
-        return this->should_execute(it->first);
-      });
+      while (!should_execute(it->first)) {
+        if (db_options_->op_buffer_cv->wait_for(
+                lk, std::chrono::seconds(5),
+                [&] { return this->should_execute(it->first); })) {
+          break;
+        }
+        LogBufferedOpWait(it->first, op, it->second.size());
+      }
     }
     lk.unlock();
     poll_op_buffer(forwarder, reply_client, op_buffer);

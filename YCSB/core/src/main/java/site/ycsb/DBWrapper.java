@@ -163,6 +163,7 @@ public class DBWrapper extends DB {
                 + " expectedOpsDone=" + expectedOpsDone
                 + " actualOpsDone=" + opsdone.get()
                 + " opsSent=" + opssent.get()
+                + " streamState=" + streamState()
                 + " timeoutMs=" + TimeUnit.NANOSECONDS.toMillis(replyTimeoutNanos));
           }
         }
@@ -198,6 +199,22 @@ public class DBWrapper extends DB {
     if (failure != null) {
       throw failure;
     }
+  }
+
+  private String streamState() {
+    StringBuilder sb = new StringBuilder();
+    sb.append("[");
+    for (int shard = 0; shard < shardNum; shard++) {
+      if (shard > 0) {
+        sb.append(",");
+      }
+      sb.append("shard").append(shard)
+        .append("{readSent=").append(opsSentByStream[shard][0])
+        .append(",writeSent=").append(opsSentByStream[shard][1])
+        .append("}");
+    }
+    sb.append("]");
+    return sb.toString();
   }
 
   private void recordAsyncFailure(String context, Throwable t) {

@@ -140,6 +140,10 @@ class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
     // check if it's OK to execute a buffered request
     bool should_execute(uint64_t target_mem_id);
 
+    void LogBufferedOpWait(uint64_t target_mem_id,
+                           const Op* request,
+                           size_t buffered_ops);
+
     bool IsMemtableBoundary(const Op* op);
 
     void ApplyMemtableBoundary(uint64_t sealed_mem_id,
