@@ -4,6 +4,7 @@
 #include <iostream>
 #include <string>
 #include <chrono>
+#include <memory>
 
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/health_check_service_interface.h>
@@ -25,8 +26,8 @@ using rubble::OpReply;
 class ReplyClient{
   public:
     ReplyClient(std::shared_ptr<Channel> channel)
-        : stub_(RubbleKvStoreService::NewStub(channel)) {    
-        stream_ = stub_->SendReply(&context_);
+        : stub_(RubbleKvStoreService::NewStub(channel)) {
+        OpenStream();
     };
 
     ~ReplyClient(){
@@ -35,28 +36,25 @@ class ReplyClient{
 
     // send the reply to the replicator
     void SendReply(const OpReply& reply){
-      if (need_recovery) {
-        std::cout << "[SendReply] need recovery, simply return\n";
-        return;
+      if (need_recovery || stream_ == nullptr) {
+        OpenStream();
       }
       // std::cout << "Sent reply, size : "  << reply.reply_size() << std::endl;
-      if (!stream_->Write(reply)) {
+      if (WriteReply(reply)) {
+        return;
+      }
+
+      CloseStream("sendReply write failed");
+      OpenStream();
+      if (!WriteReply(reply)) {
+        CloseStream("sendReply retry failed");
         need_recovery = true;
-        stream_->WritesDone();
-        Status s = stream_->Finish();
-        std::cout << "sendReply fail!"
-                  << " msg: " << s.error_message() 
-                  << " detail: " << s.error_details() 
-                  << " debug: " << context_.debug_error_string()
-                  << " shard: " << shard_idx << " client: " << client_idx << std::endl;
-        // assert(false);
       }
       //  std::cout << "sendReply client on reply: " << reply.ok() << "\n";
     }
 
     void WritesDone() {
-      stream_->WritesDone();
-      stream_->Finish();
+      CloseStream("reply client writes done");
     }
 
     void set_idx(int s, int c) {
@@ -65,12 +63,37 @@ class ReplyClient{
     }
   
   private:
+    void OpenStream() {
+      context_.reset(new ClientContext());
+      stream_ = stub_->SendReply(context_.get());
+      need_recovery = false;
+    }
+
+    bool WriteReply(const OpReply& reply) {
+      return stream_ != nullptr && stream_->Write(reply);
+    }
+
+    void CloseStream(const char* reason) {
+      if (stream_ == nullptr) {
+        return;
+      }
+      stream_->WritesDone();
+      Status s = stream_->Finish();
+      std::cout << reason
+                << " msg: " << s.error_message()
+                << " detail: " << s.error_details()
+                << " debug: " << (context_ == nullptr ? "" : context_->debug_error_string())
+                << " shard: " << shard_idx << " client: " << client_idx << std::endl;
+      stream_.reset();
+      context_.reset();
+    }
+
     int shard_idx = -1;
     int client_idx = -1;
 
     // Context for the client. It could be used to convey extra information to
     // the server and/or tweak certain RPC behaviors.
-    ClientContext context_;
+    std::unique_ptr<ClientContext> context_;
 
     // The bidirectional,synchronous stream for sending/receiving messages.
     std::unique_ptr<ClientReaderWriter<OpReply, Reply>> stream_;

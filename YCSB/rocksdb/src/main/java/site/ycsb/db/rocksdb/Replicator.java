@@ -277,7 +277,10 @@ public class Replicator {
           assert(clientIdx == reply.getClientIdx());
           assert(isWrite   == (reply.getReplies(0).getType() != OpType.GET &&
             reply.getReplies(0).getType() != OpType.SCAN));
-          StreamObserver<OpReply> observer = observerMap[shardIdx][clientIdx][isWriteInt];
+          StreamObserver<OpReply> observer;
+          synchronized (observerMap) {
+            observer = observerMap[shardIdx][clientIdx][isWriteInt];
+          }
           if (observer == null) {
             LOGGER.error("Missing RubbleDB reply observer: shard={} client={} write={} replies={}",
                 shardIdx, clientIdx, isWrite, reply.getRepliesCount());
@@ -300,7 +303,19 @@ public class Replicator {
 
         @Override
         public void onCompleted() {
-          observerMap[shardIdx][clientIdx][isWriteInt].onCompleted();
+          StreamObserver<OpReply> observer = null;
+          if (shardIdx >= 0 && clientIdx >= 0 && isWriteInt >= 0) {
+            synchronized (observerMap) {
+              observer = observerMap[shardIdx][clientIdx][isWriteInt];
+              observerMap[shardIdx][clientIdx][isWriteInt] = null;
+            }
+          }
+          if (observer != null) {
+            observer.onCompleted();
+          } else {
+            LOGGER.warn("RubbleDB reply stream completed without an active observer: shard={} client={} write={}",
+                shardIdx, clientIdx, isWrite);
+          }
           responseObserver.onCompleted();
           System.out.println(logString("sendReply.onCompleted"));
         }
@@ -375,10 +390,12 @@ public class Replicator {
           assert(isWrite   == (request.getOps(0).getType() != OpType.GET &&
             request.getOps(0).getType() != OpType.SCAN));
 
-          if (responseObserver != observerMap[shardIdx][clientIdx][isWriteInt]) {
-            System.out.println("observerMap[" + shardIdx + "] " + "[" + clientIdx + "] " + "[" + isWriteInt + "] " +
-                "changes from " + observerMap[shardIdx][clientIdx][isWriteInt] + " to " + responseObserver);
-            observerMap[shardIdx][clientIdx][isWriteInt] = responseObserver;
+          synchronized (observerMap) {
+            if (responseObserver != observerMap[shardIdx][clientIdx][isWriteInt]) {
+              System.out.println("observerMap[" + shardIdx + "] " + "[" + clientIdx + "] " + "[" + isWriteInt + "] " +
+                  "changes from " + observerMap[shardIdx][clientIdx][isWriteInt] + " to " + responseObserver);
+              observerMap[shardIdx][clientIdx][isWriteInt] = responseObserver;
+            }
           }
 
           if (!isWrite) {
