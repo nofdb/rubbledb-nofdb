@@ -10,6 +10,7 @@
 #include <queue>
 #include <map>
 #include <thread>
+#include <mutex>
 
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/health_check_service_interface.h>
@@ -159,6 +160,10 @@ class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
 
     void HandleSingleOp(SingleOp* singleOp, Forwarder* forwarder, ReplyClient* reply_client);
 
+    rocksdb::Status PutWithWriteGuard(const rocksdb::WriteOptions& options,
+                                      const std::string& key,
+                                      const std::string& value);
+
     void PostProcessing(SingleOp* singleOp, Forwarder* forwarder, ReplyClient* reply_client);
 
     // actually handle the SyncRequest
@@ -275,6 +280,7 @@ class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
     time_point<high_resolution_clock> batch_end_time_;
     std::thread status_thread_;
     std::map< std::thread::id, std::map< uint64_t, std::queue<SingleOp*> >* > buffers_;
+    std::mutex secondary_write_mu_;
     std::mutex deleted_slots_mu_;
     std::unordered_set<int> deleted_slots_;
 };

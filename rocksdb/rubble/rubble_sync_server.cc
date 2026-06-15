@@ -586,6 +586,17 @@ void RubbleKvServiceImpl::poll_op_buffer(Forwarder* forwarder, ReplyClient* repl
 }
 
 
+rocksdb::Status RubbleKvServiceImpl::PutWithWriteGuard(
+    const rocksdb::WriteOptions& options, const std::string& key,
+    const std::string& value) {
+  if (is_rubble_ && !is_head_) {
+    std::lock_guard<std::mutex> lk{secondary_write_mu_};
+    return db_->Put(options, key, value);
+  }
+  return db_->Put(options, key, value);
+}
+
+
 void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarder, ReplyClient* reply_client) {
   rocksdb::Status s;
   // rocksdb::Status ss;
@@ -650,7 +661,7 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
       
       break;
     case rubble::PUT:
-      s = db_->Put(wo, singleOp->key(), singleOp->value());
+      s = PutWithWriteGuard(wo, singleOp->key(), singleOp->value());
       assert(s.get_target_mem_id() != 0);
       w_op_counter_.fetch_add(1);
       if (!s.ok()) {
@@ -704,7 +715,7 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
         assert(false);
       }
 
-      s = db_->Put(wo, singleOp->key(), singleOp->value());
+      s = PutWithWriteGuard(wo, singleOp->key(), singleOp->value());
       assert(s.get_target_mem_id() != 0);
       w_op_counter_.fetch_add(1);
       if (!s.ok()) {
