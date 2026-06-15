@@ -1626,8 +1626,13 @@ rocksdb::IOStatus RubbleKvServiceImpl::DeleteSstFiles(const rocksdb::VersionEdit
         // }
 
         if (ios.ok()){
-            // Evict cache entry for the deleted file
-            rocksdb::TableCache::Evict(table_cache_, file_number);
+            // Secondary/tail nodes can run without RocksDB's shared table cache.
+            if (table_cache_ != nullptr) {
+                rocksdb::TableCache::Evict(table_cache_, file_number);
+            } else {
+                std::cerr << "[Rubble delete] skip table cache eviction for file "
+                          << file_number << " because table_cache_ is null" << std::endl;
+            }
             // delete the symbolic link
             ios = fs_->DeleteFile(file_path, rocksdb::IOOptions(), nullptr); 
             if(ios.IsIOError()){
