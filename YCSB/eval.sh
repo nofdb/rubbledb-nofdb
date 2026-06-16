@@ -28,6 +28,11 @@ RUBBLE_REPLY_TIMEOUT_MS="${RUBBLE_REPLY_TIMEOUT_MS:-120000}"
 RUBBLE_DIAG="${RUBBLE_DIAG:-0}"
 RUBBLE_STATUS_INTERVAL_MS="${RUBBLE_STATUS_INTERVAL_MS:-5000}"
 RUBBLE_SLOW_PUT_MS="${RUBBLE_SLOW_PUT_MS:-5000}"
+RUBBLE_WAL_SYNC="${RUBBLE_WAL_SYNC:-0}"
+RUBBLE_LATENCY_BREAKDOWN="${RUBBLE_LATENCY_BREAKDOWN:-0}"
+RUBBLE_BREAKDOWN_SAMPLE_LIMIT="${RUBBLE_BREAKDOWN_SAMPLE_LIMIT:-0}"
+RUBBLE_TIME_SYNC_SAMPLES="${RUBBLE_TIME_SYNC_SAMPLES:-9}"
+RUBBLE_PHASE="${RUBBLE_PHASE:-${phase}}"
 RUBBLE_CLIENT_IP="${RUBBLE_CLIENT_IP:-10.10.1.1}"
 RUBBLE_RF="${RUBBLE_RF:-${rf}}"
 if [ -z "${RUBBLE_NODE_IPS:-}" ]; then
@@ -51,6 +56,7 @@ echo "[rubbledb-eval] phase=${phase} workload=${workload} mode=${mode} rf=${rf} 
 echo "[rubbledb-eval] recordcount=${RUBBLE_YCSB_RECORD_COUNT:-workload_default} operationcount=${RUBBLE_YCSB_OPERATION_COUNT:-workload_default} reply_timeout_ms=${RUBBLE_REPLY_TIMEOUT_MS}"
 echo "[rubbledb-eval] recovery_enabled=${RUBBLE_RECOVERY_ENABLED:-false} client_ip=${RUBBLE_CLIENT_IP} node_ips=${RUBBLE_NODE_IPS}"
 echo "[rubbledb-eval] diag=${RUBBLE_DIAG} status_interval_ms=${RUBBLE_STATUS_INTERVAL_MS} slow_put_ms=${RUBBLE_SLOW_PUT_MS}"
+echo "[rubbledb-eval] wal_sync=${RUBBLE_WAL_SYNC} latency_breakdown=${RUBBLE_LATENCY_BREAKDOWN} breakdown_sample_limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} time_sync_samples=${RUBBLE_TIME_SYNC_SAMPLES}"
 
 replicator_port=50040
 shard_port=50050
@@ -61,6 +67,7 @@ scp_arg="-o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null -o StrictHostKeyCh
 
 # 添加 outputs 目录
 output_dir="/users/${username}/outputs"
+RUBBLE_BREAKDOWN_DIR="${RUBBLE_BREAKDOWN_DIR:-${output_dir}/breakdown}"
 
 # monitor 相关
 cpu_monitor_pid="${rubble_dir}/cpu_monitor.pid"
@@ -75,7 +82,7 @@ rubble_server_ip()
 rubble_remote_env()
 {
     local local_ip=$1
-    printf 'env RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_LOCAL_IP=%q RUBBLE_REPLICATOR_ADDR=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q RUBBLE_DIAG=%q RUBBLE_STATUS_INTERVAL_MS=%q RUBBLE_SLOW_PUT_MS=%q ' \
+    printf 'env RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_LOCAL_IP=%q RUBBLE_REPLICATOR_ADDR=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q RUBBLE_DIAG=%q RUBBLE_STATUS_INTERVAL_MS=%q RUBBLE_SLOW_PUT_MS=%q RUBBLE_WAL_SYNC=%q RUBBLE_LATENCY_BREAKDOWN=%q RUBBLE_BREAKDOWN_DIR=%q RUBBLE_BREAKDOWN_SAMPLE_LIMIT=%q RUBBLE_PHASE=%q ' \
         "$RUBBLE_CLIENT_IP" \
         "$RUBBLE_NODE_IPS" \
         "$RUBBLE_RF" \
@@ -87,7 +94,12 @@ rubble_remote_env()
         "$RUBBLE_SST_SLOT_PADDING_BYTES" \
         "$RUBBLE_DIAG" \
         "$RUBBLE_STATUS_INTERVAL_MS" \
-        "$RUBBLE_SLOW_PUT_MS"
+        "$RUBBLE_SLOW_PUT_MS" \
+        "$RUBBLE_WAL_SYNC" \
+        "$RUBBLE_LATENCY_BREAKDOWN" \
+        "$RUBBLE_BREAKDOWN_DIR" \
+        "$RUBBLE_BREAKDOWN_SAMPLE_LIMIT" \
+        "$RUBBLE_PHASE"
 }
 
 ssh_with_retry()
@@ -187,7 +199,7 @@ launch_all_nodes()
     do
         local ip=$(rubble_server_ip "$i")
         ssh_without_retry ${ip} "cd ${rubble_dir}; sudo pkill -f server_start_monitor; sudo pkill -f server_kill_monitor;"
-        ssh_with_retry ${ip} "rm -rf ${output_dir}; mkdir -p ${output_dir}; mkdir -p ${output_dir}/figures;"
+        ssh_with_retry ${ip} "rm -rf ${output_dir}; mkdir -p ${output_dir}; mkdir -p ${output_dir}/figures; mkdir -p ${RUBBLE_BREAKDOWN_DIR};"
         ssh_with_retry ${ip} "cd ${rubble_dir}; sudo killall db_node dstat iostat perf > /dev/null 2>&1;"
         ssh_with_retry ${ip} "cd ${rubble_dir}; sudo bash clean.sh ${shard_num} > /dev/null 2>&1;"
         ssh_with_retry ${ip} "cd ${rubble_dir}; sudo bash change-mode.sh ${mode} 1 4;"
@@ -229,7 +241,11 @@ start_replicator()
     replicator_args=$(assemble_args)
     nohup ./bin/ycsb.sh replicator rocksdb -s -P workloads/workload${workload} \
         -p port=$replicator_port $replicator_args -p replica=$rf \
-        -p rubble.recovery.enabled=${RUBBLE_RECOVERY_ENABLED:-false} > replicator.out 2>&1 &
+        -p rubble.recovery.enabled=${RUBBLE_RECOVERY_ENABLED:-false} \
+        -p rubble.latency.breakdown=${RUBBLE_LATENCY_BREAKDOWN} \
+        -p rubble.breakdown.dir=${RUBBLE_BREAKDOWN_DIR} \
+        -p rubble.breakdown.sample.limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} \
+        -p rubble.phase=${RUBBLE_PHASE} > replicator.out 2>&1 &
     echo $! > replicator.pid
 }
 
@@ -250,7 +266,7 @@ record_stats()
 
 assemble_args()
 {
-    local arg="-p shard=${shard_num} -p client=${client_num} -p rubble.node.ips=${RUBBLE_NODE_IPS} -p rubble.replicator.addr=${RUBBLE_CLIENT_IP}:${replicator_port} "
+    local arg="-p shard=${shard_num} -p client=${client_num} -p rubble.node.ips=${RUBBLE_NODE_IPS} -p rubble.replicator.addr=${RUBBLE_CLIENT_IP}:${replicator_port} -p rubble.shard.port.base=${shard_port} -p rubble.latency.breakdown=${RUBBLE_LATENCY_BREAKDOWN} -p rubble.breakdown.dir=${RUBBLE_BREAKDOWN_DIR} -p rubble.breakdown.sample.limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} -p rubble.time.sync.samples=${RUBBLE_TIME_SYNC_SAMPLES} -p rubble.phase=${RUBBLE_PHASE} "
     for (( i=0; i<${shard_num}; i++ ))
     do
         local port=$(($shard_port + $i))
@@ -410,6 +426,7 @@ fi
 # make output dir
 mkdir -p "${output_dir}"
 mkdir -p "${output_dir}/figures"
+mkdir -p "${RUBBLE_BREAKDOWN_DIR}"
 
 # 1. start db instances. A measured load starts from a clean DB. A measured run
 # must reuse the DB created by an earlier load phase.

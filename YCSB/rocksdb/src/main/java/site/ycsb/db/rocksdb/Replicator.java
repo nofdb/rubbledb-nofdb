@@ -18,7 +18,14 @@ import java.util.Properties;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.io.BufferedWriter;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import java.util.concurrent.atomic.LongAccumulator;
 import java.util.List;
 import java.sql.Timestamp;
@@ -62,6 +69,15 @@ public class Replicator {
   private final boolean recoveryEnabled;
   private volatile boolean stopping = false;
   // HEARTBEAT
+  private static final Object BREAKDOWN_LOCK = new Object();
+  private static boolean breakdownConfigured = false;
+  private static boolean breakdownEnabled = false;
+  private static long breakdownSampleLimit = 0L;
+  private static String breakdownPhase = "unknown";
+  private static String breakdownClockDomain = "unknown";
+  private static String breakdownNodeId = "unknown";
+  private static String breakdownProcessId = "unknown";
+  private static BufferedWriter breakdownWriter = null;
 
   private static String propertyOrEnv(String property, String env, String fallback) {
     String value = props == null ? null : props.getProperty(property);
@@ -73,6 +89,184 @@ public class Replicator {
       return value.trim();
     }
     return fallback;
+  }
+
+  private static boolean boolValue(String value) {
+    return "1".equals(value) || "true".equalsIgnoreCase(value)
+        || "yes".equalsIgnoreCase(value) || "on".equalsIgnoreCase(value);
+  }
+
+  private static long longPropertyOrEnv(String property, String env, long fallback) {
+    String value = propertyOrEnv(property, env, Long.toString(fallback));
+    try {
+      return Long.parseLong(value);
+    } catch (NumberFormatException e) {
+      LOGGER.warn("Invalid RubbleDB long property {} / {}={}, using default {}",
+          property, env, value, fallback);
+      return fallback;
+    }
+  }
+
+  private static String sanitizeFilePart(String value) {
+    return value.replaceAll("[^A-Za-z0-9_.-]", "_");
+  }
+
+  private static String processNamePart() {
+    return sanitizeFilePart(ManagementFactory.getRuntimeMXBean().getName());
+  }
+
+  private static void configureBreakdownLogger() {
+    synchronized (BREAKDOWN_LOCK) {
+      if (breakdownConfigured) {
+        return;
+      }
+      breakdownConfigured = true;
+      breakdownEnabled = boolValue(propertyOrEnv("rubble.latency.breakdown",
+          "RUBBLE_LATENCY_BREAKDOWN", "false"));
+      breakdownSampleLimit = longPropertyOrEnv("rubble.breakdown.sample.limit",
+          "RUBBLE_BREAKDOWN_SAMPLE_LIMIT", 0L);
+      breakdownPhase = propertyOrEnv("rubble.phase", "RUBBLE_PHASE", "unknown");
+      breakdownProcessId = processNamePart();
+      breakdownNodeId = propertyOrEnv("rubble.node.id", "RUBBLE_LOCAL_NODE_ID", "replicator");
+      breakdownClockDomain = "replicator:" + breakdownNodeId + ":" + breakdownProcessId;
+      if (!breakdownEnabled) {
+        return;
+      }
+
+      String dirValue = propertyOrEnv("rubble.breakdown.dir", "RUBBLE_BREAKDOWN_DIR",
+          "/users/root/outputs/breakdown");
+      try {
+        Path dir = Paths.get(dirValue);
+        Files.createDirectories(dir);
+        Path file = dir.resolve("replicator_" + processNamePart() + ".tsv");
+        breakdownWriter = Files.newBufferedWriter(file, UTF_8,
+            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        breakdownWriter.write("source\trole\tevent\tphase\top_id\tclient_send_ns\tshard\tclient\tis_write\t"
+            + "op_type\tkey_hash\tstart_ns\tend_ns\tduration_ns\tclock_domain\tnode_id\tprocess_id\t"
+            + "ref_start_ns\tref_end_ns\toffset_to_client_ns\toffset_error_ns\ttarget_addr\n");
+        breakdownWriter.flush();
+        LOGGER.info("RubbleDB latency breakdown enabled sample_limit={} phase={}",
+            breakdownSampleLimit, breakdownPhase);
+      } catch (IOException e) {
+        breakdownEnabled = false;
+        LOGGER.warn("Failed to initialize RubbleDB replicator latency breakdown logger", e);
+      }
+    }
+  }
+
+  private static boolean shouldLogBreakdown(int opId) {
+    return breakdownEnabled && opId >= 0
+        && (breakdownSampleLimit <= 0 || opId <= breakdownSampleLimit);
+  }
+
+  private static TraceSpan traceSpan(String source, String role, String event,
+                                     long startNs, long endNs) {
+    return TraceSpan.newBuilder()
+        .setSource(source)
+        .setRole(role)
+        .setEvent(event)
+        .setDurationNs(Math.max(0L, endNs - startNs))
+        .setStartNs(startNs)
+        .setEndNs(endNs)
+        .setClockDomain(breakdownClockDomain)
+        .setNodeId(breakdownNodeId)
+        .setProcessId(breakdownProcessId)
+        .build();
+  }
+
+  private static Op addTraceSpan(Op request, String source, String role, String event,
+                                 long startNs, long endNs) {
+    if (request == null || !shouldLogBreakdown(request.getId())) {
+      return request;
+    }
+    return request.toBuilder()
+        .addTraceSpans(traceSpan(source, role, event, startNs, endNs))
+        .build();
+  }
+
+  private static OpReply addTraceSpan(OpReply reply, String source, String role, String event,
+                                      long startNs, long endNs) {
+    if (reply == null || !shouldLogBreakdown(reply.getId())) {
+      return reply;
+    }
+    return reply.toBuilder()
+        .addTraceSpans(traceSpan(source, role, event, startNs, endNs))
+        .build();
+  }
+
+  private static String localBreakdownMetaSuffix() {
+    return "\t" + breakdownClockDomain
+        + "\t" + breakdownNodeId
+        + "\t" + breakdownProcessId
+        + "\t0\t0\t0\t0\t";
+  }
+
+  private static void logBreakdown(String event, Op request, long startNs, long endNs) {
+    if (request == null || !shouldLogBreakdown(request.getId())) {
+      return;
+    }
+    String opType = "UNKNOWN";
+    int keyHash = 0;
+    boolean isWrite = false;
+    if (request.getOpsCount() > 0) {
+      SingleOp op = request.getOps(0);
+      opType = op.getType().name();
+      keyHash = op.getKey().hashCode();
+      isWrite = op.getType() != OpType.GET && op.getType() != OpType.SCAN;
+    }
+    writeBreakdownLine("replicator\treplicator\t" + event + "\t" + breakdownPhase
+        + "\t" + request.getId()
+        + "\t" + request.getTime()
+        + "\t" + request.getShardIdx()
+        + "\t" + request.getClientIdx()
+        + "\t" + (isWrite ? 1 : 0)
+        + "\t" + opType
+        + "\t" + keyHash
+        + "\t" + startNs
+        + "\t" + endNs
+        + "\t" + Math.max(0L, endNs - startNs)
+        + localBreakdownMetaSuffix()
+        + "\n");
+  }
+
+  private static void logBreakdown(String event, OpReply reply, long startNs, long endNs) {
+    if (reply == null || reply.getRepliesCount() == 0 || !breakdownEnabled) {
+      return;
+    }
+    int opId = reply.getId() == 0 ? -1 : reply.getId();
+    SingleOpReply op = reply.getReplies(0);
+    boolean isWrite = op.getType() != OpType.GET && op.getType() != OpType.SCAN;
+    writeBreakdownLine("replicator\treplicator\t" + event + "\t" + breakdownPhase
+        + "\t" + opId
+        + "\t" + reply.getTime()
+        + "\t" + reply.getShardIdx()
+        + "\t" + reply.getClientIdx()
+        + "\t" + (isWrite ? 1 : 0)
+        + "\t" + op.getType().name()
+        + "\t" + op.getKey().hashCode()
+        + "\t" + startNs
+        + "\t" + endNs
+        + "\t" + Math.max(0L, endNs - startNs)
+        + localBreakdownMetaSuffix()
+        + "\n");
+  }
+
+  private static void writeBreakdownLine(String line) {
+    if (!breakdownEnabled) {
+      return;
+    }
+    synchronized (BREAKDOWN_LOCK) {
+      if (breakdownWriter == null) {
+        return;
+      }
+      try {
+        breakdownWriter.write(line);
+        breakdownWriter.flush();
+      } catch (IOException e) {
+        breakdownEnabled = false;
+        LOGGER.warn("Failed to write RubbleDB replicator latency breakdown log", e);
+      }
+    }
   }
 
   private static String[] configuredRubbleNodeIps(int rf) {
@@ -140,6 +334,7 @@ public class Replicator {
   }
   
   public Replicator() throws IOException {
+    configureBreakdownLogger();
     this.shardNum = Integer.parseInt(props.getProperty("shard"));
     this.clientNum = Integer.parseInt(props.getProperty("client"));
     String[] headNode = new String[shardNum];
@@ -225,6 +420,18 @@ public class Replicator {
         recoverThreads[i].join(1000);
       }
     }
+    synchronized (BREAKDOWN_LOCK) {
+      if (breakdownWriter != null) {
+        try {
+          breakdownWriter.flush();
+          breakdownWriter.close();
+        } catch (IOException e) {
+          LOGGER.warn("Failed to close RubbleDB replicator latency breakdown logger", e);
+        } finally {
+          breakdownWriter = null;
+        }
+      }
+    }
   }
 
   private void blockUntilShutdown() throws InterruptedException {
@@ -247,6 +454,22 @@ public class Replicator {
     RubbleKvStoreService() {}
 
     @Override
+    public void timeSync(TimeSyncRequest request, StreamObserver<TimeSyncReply> responseObserver) {
+      long receiveNs = System.nanoTime();
+      TimeSyncReply reply = TimeSyncReply.newBuilder()
+          .setClockDomain(breakdownClockDomain)
+          .setNodeId(breakdownNodeId)
+          .setProcessId(breakdownProcessId)
+          .setRemoteReceiveNs(receiveNs)
+          .setRemoteSendNs(System.nanoTime())
+          .setRequesterSendNs(request.getRequesterSendNs())
+          .setSequence(request.getSequence())
+          .build();
+      responseObserver.onNext(reply);
+      responseObserver.onCompleted();
+    }
+
+    @Override
     public StreamObserver<OpReply> sendReply(final StreamObserver<Reply> responseObserver) {
       return new StreamObserver<OpReply>() {
         private boolean isWrite;
@@ -261,6 +484,10 @@ public class Replicator {
 
         @Override
         public void onNext(OpReply reply) {
+          long receiveNs = System.nanoTime();
+          reply = addTraceSpan(reply, "replicator", "replicator",
+              "replicator_tail_reply_receive", receiveNs, receiveNs);
+          logBreakdown("replicator_tail_reply_receive", reply, receiveNs, receiveNs);
           if (reply.getRepliesCount() == 0) {
             LOGGER.error("Empty RubbleDB reply from tail: shard={} client={}",
                 reply.getShardIdx(), reply.getClientIdx());
@@ -287,7 +514,10 @@ public class Replicator {
             return;
           }
           try {
+            long forwardStartNs = System.nanoTime();
             observer.onNext(reply);
+            long forwardEndNs = System.nanoTime();
+            logBreakdown("replicator_reply_to_client", reply, forwardStartNs, forwardEndNs);
           } catch (RuntimeException e) {
             LOGGER.error("Failed to forward RubbleDB reply: shard={} client={} write={} replies={}",
                 shardIdx, clientIdx, isWrite, reply.getRepliesCount(), e);
@@ -378,6 +608,10 @@ public class Replicator {
 
         @Override
         public void onNext(Op request) {
+          long receiveNs = System.nanoTime();
+          request = addTraceSpan(request, "replicator", "replicator",
+              "replicator_receive", receiveNs, receiveNs);
+          logBreakdown("replicator_receive", request, receiveNs, receiveNs);
           if (shardIdx == -1) {
             shardIdx   = request.getShardIdx();
             clientIdx  = request.getClientIdx();
@@ -416,7 +650,10 @@ public class Replicator {
                 e.printStackTrace();
               }
             }
+            long forwardStartNs = System.nanoTime();
             tailObserver.onNext(request);
+            long forwardEndNs = System.nanoTime();
+            logBreakdown("replicator_forward_tail", request, forwardStartNs, forwardEndNs);
           } else {
             if (headObserver == null) {
               buildObserver(isWrite);
@@ -443,7 +680,10 @@ public class Replicator {
                 e.printStackTrace();
               }
             }
+            long forwardStartNs = System.nanoTime();
             headObserver.onNext(request);
+            long forwardEndNs = System.nanoTime();
+            logBreakdown("replicator_forward_head", request, forwardStartNs, forwardEndNs);
             opssent.accumulate(request.getOpsCount());
           }
 

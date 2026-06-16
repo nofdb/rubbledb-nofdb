@@ -18,6 +18,8 @@ service RubbleKvStoreService {
     // used by the tail node to send the true rely to the replicator
     rpc SendReply(stream OpReply) returns (stream Reply){}
 
+    rpc TimeSync(TimeSyncRequest) returns (TimeSyncReply) {}
+
     rpc Recover(RecoverRequest) returns (Empty) {}
 }
 
@@ -46,6 +48,7 @@ message Op {
     uint64 sealed_mem_id = 9;
     uint64 sealed_mem_op_count = 10;
     uint64 next_mem_id = 11;
+    repeated TraceSpan trace_spans = 12;
     // repeated string status = 7;
     // repeated string value = 8;
 }
@@ -56,6 +59,20 @@ message OpReply {
     int32 client_idx = 3;
     repeated SingleOpReply replies = 4;
     int64 time = 5;
+    repeated TraceSpan trace_spans = 6;
+    int32 id = 7;
+}
+
+message TraceSpan {
+    string source = 1;
+    string role = 2;
+    string event = 3;
+    uint64 duration_ns = 4;
+    uint64 start_ns = 5;
+    uint64 end_ns = 6;
+    string clock_domain = 7;
+    string node_id = 8;
+    string process_id = 9;
 }
 
 message SingleOp{
@@ -98,6 +115,22 @@ message SyncRequest {
 
 message SyncReply {
     string message = 1;
+}
+
+message TimeSyncRequest {
+    string requester = 1;
+    uint64 requester_send_ns = 2;
+    uint32 sequence = 3;
+}
+
+message TimeSyncReply {
+    string clock_domain = 1;
+    string node_id = 2;
+    string process_id = 3;
+    uint64 remote_receive_ns = 4;
+    uint64 remote_send_ns = 5;
+    uint64 requester_send_ns = 6;
+    uint32 sequence = 7;
 }
 
 enum Action {

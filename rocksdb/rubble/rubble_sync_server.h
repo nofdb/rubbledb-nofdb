@@ -43,6 +43,9 @@ using rubble::Op;
 using rubble::OpReply;
 using rubble::SingleOp;
 using rubble::SingleOpReply;
+using rubble::TraceSpan;
+using rubble::TimeSyncRequest;
+using rubble::TimeSyncReply;
 using rubble::OpType_Name;
 using rubble::RecoverRequest;
 using rubble::Empty;
@@ -71,6 +74,9 @@ class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
   
   // heartbeat between Replicator and db servers
   Status Recover(ServerContext* context, const RecoverRequest* request, Empty* reply) override;
+
+  Status TimeSync(ServerContext* context, const TimeSyncRequest* request,
+                  TimeSyncReply* reply) override;
 
   rocksdb::ColumnFamilyData* GetCFD();
 

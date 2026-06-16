@@ -8,6 +8,7 @@
 #include "db/ship_job.h"
 #include <ctime>
 #include <cstdlib>
+#include <cctype>
 #include <unistd.h>
 #include <error.h>
 #include <string>
@@ -16,6 +17,8 @@
 #include <limits>
 #include <set>
 #include <sstream>
+#include <fstream>
+#include <functional>
 #include "util/coding.h"
 
 static volatile std::atomic<uint64_t> flushed_mem{0};
@@ -55,6 +58,170 @@ uint64_t RubbleNowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
+}
+
+uint64_t RubbleNowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool RubbleEnvEnabled(const char* name) {
+  const char* value = std::getenv(name);
+  return value != nullptr && value[0] != '\0' && value[0] != '0' &&
+         std::string(value) != "false" && std::string(value) != "FALSE";
+}
+
+bool RubbleWalSyncEnabled() {
+  return RubbleEnvEnabled("RUBBLE_WAL_SYNC");
+}
+
+std::string RubbleEnvString(const char* name, const char* fallback) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || value[0] == '\0') {
+    return fallback;
+  }
+  return value;
+}
+
+std::string RubbleSanitizeFilePart(std::string value) {
+  for (char& ch : value) {
+    if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-')) {
+      ch = '_';
+    }
+  }
+  return value;
+}
+
+const char* RubbleNodeRole(bool is_head, bool is_tail) {
+  if (is_head && is_tail) {
+    return "single";
+  }
+  if (is_head) {
+    return "head";
+  }
+  if (is_tail) {
+    return "tail";
+  }
+  return "middle";
+}
+
+std::string RubbleLocalNodeId() {
+  return RubbleEnvString("RUBBLE_LOCAL_IP", "unknown");
+}
+
+std::string RubbleProcessId() {
+  return std::to_string(static_cast<long long>(getpid()));
+}
+
+std::string RubbleClockDomain() {
+  return "db_node:" + RubbleLocalNodeId() + ":" + RubbleProcessId();
+}
+
+bool RubbleBreakdownShouldLog(int64_t op_id) {
+  if (!RubbleEnvEnabled("RUBBLE_LATENCY_BREAKDOWN")) {
+    return false;
+  }
+  if (op_id < 0) {
+    return false;
+  }
+  uint64_t limit = RubbleEnvU64("RUBBLE_BREAKDOWN_SAMPLE_LIMIT", 0);
+  return limit == 0 || static_cast<uint64_t>(op_id) <= limit;
+}
+
+void RubbleAddTraceSpan(Op* request, const char* source, const char* role,
+                        const char* event, uint64_t start_ns,
+                        uint64_t end_ns) {
+  if (request == nullptr || !RubbleBreakdownShouldLog(request->id())) {
+    return;
+  }
+  TraceSpan* span = request->add_trace_spans();
+  span->set_source(source);
+  span->set_role(role);
+  span->set_event(event);
+  span->set_duration_ns(end_ns >= start_ns ? end_ns - start_ns : 0);
+  span->set_start_ns(start_ns);
+  span->set_end_ns(end_ns);
+  span->set_clock_domain(RubbleClockDomain());
+  span->set_node_id(RubbleLocalNodeId());
+  span->set_process_id(RubbleProcessId());
+}
+
+void RubbleCopyTraceSpansToReply(const Op* request, OpReply* reply) {
+  if (request == nullptr || reply == nullptr || !RubbleBreakdownShouldLog(request->id())) {
+    return;
+  }
+  reply->clear_trace_spans();
+  for (const TraceSpan& span : request->trace_spans()) {
+    *reply->add_trace_spans() = span;
+  }
+}
+
+void RubbleBreakdownLog(const char* source, const char* role,
+                        const char* event, Op* request,
+                        const SingleOp* single_op,
+                        uint64_t start_ns, uint64_t end_ns) {
+  if (request == nullptr || !RubbleBreakdownShouldLog(request->id())) {
+    return;
+  }
+  RubbleAddTraceSpan(request, source, role, event, start_ns, end_ns);
+
+  static std::mutex mu;
+  static bool initialized = false;
+  static std::ofstream out;
+
+  std::lock_guard<std::mutex> lock(mu);
+  if (!initialized) {
+    std::string dir = RubbleEnvString("RUBBLE_BREAKDOWN_DIR", "/users/root/outputs/breakdown");
+    std::string local_ip = RubbleSanitizeFilePart(RubbleEnvString("RUBBLE_LOCAL_IP", "unknown"));
+    std::ostringstream path;
+    path << dir << "/" << source << "_" << local_ip << "_" << getpid() << ".tsv";
+    out.open(path.str(), std::ios::out | std::ios::app);
+    if (out.is_open()) {
+      out << "source\trole\tevent\tphase\top_id\tclient_send_ns\tshard\tclient\tis_write\t"
+          << "op_type\tkey_hash\tstart_ns\tend_ns\tduration_ns\tclock_domain\tnode_id\tprocess_id\t"
+          << "ref_start_ns\tref_end_ns\toffset_to_client_ns\toffset_error_ns\ttarget_addr\n";
+    }
+    initialized = true;
+  }
+  if (!out.is_open()) {
+    return;
+  }
+
+  const char* phase = std::getenv("RUBBLE_PHASE");
+  std::string phase_value = (phase == nullptr || phase[0] == '\0') ? "unknown" : phase;
+  std::string op_type = "UNKNOWN";
+  int64_t key_hash = 0;
+  bool is_write = false;
+  if (single_op != nullptr) {
+    op_type = OpType_Name(single_op->type());
+    key_hash = static_cast<int64_t>(std::hash<std::string>{}(single_op->key()));
+    is_write = single_op->type() != rubble::GET && single_op->type() != rubble::SCAN;
+  } else if (request->ops_size() > 0) {
+    op_type = OpType_Name(request->ops(0).type());
+    key_hash = static_cast<int64_t>(std::hash<std::string>{}(request->ops(0).key()));
+    is_write = request->ops(0).type() != rubble::GET && request->ops(0).type() != rubble::SCAN;
+  }
+
+  out << source << '\t'
+      << role << '\t'
+      << event << '\t'
+      << phase_value << '\t'
+      << request->id() << '\t'
+      << request->time() << '\t'
+      << request->shard_idx() << '\t'
+      << request->client_idx() << '\t'
+      << (is_write ? 1 : 0) << '\t'
+      << op_type << '\t'
+      << key_hash << '\t'
+      << start_ns << '\t'
+      << end_ns << '\t'
+      << (end_ns >= start_ns ? end_ns - start_ns : 0)
+      << '\t' << RubbleClockDomain()
+      << '\t' << RubbleLocalNodeId()
+      << '\t' << RubbleProcessId()
+      << "\t0\t0\t0\t0\t"
+      << '\n';
 }
 
 int SstSlotSizeClass(uint64_t file_size, uint64_t target_file_size_base,
@@ -282,6 +449,11 @@ Status RubbleKvServiceImpl::DoOp(ServerContext* context,
       Op* request = new Op(tmp_op);
       OpReply* reply = new OpReply();
       reply->set_time(request->time());
+      reply->set_id(request->id());
+      uint64_t receive_ns = RubbleNowNs();
+      RubbleBreakdownLog("db_node", RubbleNodeRole(is_head_, is_tail_),
+                         "server_receive", request, nullptr,
+                         receive_ns, receive_ns);
       // if (request->ops(0).type() == rubble::PUT) {
       //   for (int i = 0; i < request->ops_size(); i++) {
       //     std::cout << "Check key: " << request->ops(i).key() << " value: " << request->ops(i).value() << std::endl;
@@ -340,6 +512,20 @@ Status RubbleKvServiceImpl::DoOp(ServerContext* context,
     }
 
     return Status::OK;
+}
+
+Status RubbleKvServiceImpl::TimeSync(ServerContext* context,
+                                     const TimeSyncRequest* request,
+                                     TimeSyncReply* reply) {
+  uint64_t receive_ns = RubbleNowNs();
+  reply->set_clock_domain(RubbleClockDomain());
+  reply->set_node_id(RubbleLocalNodeId());
+  reply->set_process_id(RubbleProcessId());
+  reply->set_remote_receive_ns(receive_ns);
+  reply->set_remote_send_ns(RubbleNowNs());
+  reply->set_requester_send_ns(request->requester_send_ns());
+  reply->set_sequence(request->sequence());
+  return Status::OK;
 }
 
 void RubbleKvServiceImpl::SetDoOpReplyMessage(OpReply *reply) {
@@ -543,6 +729,8 @@ void RubbleKvServiceImpl::HandleOp(Op* op, OpReply* reply,
 
   reply->set_shard_idx(op->shard_idx());
   reply->set_client_idx(op->client_idx());
+  reply->set_time(op->time());
+  reply->set_id(op->id());
 
   batch_counter_.fetch_add(1);
   // There is a bug that op->ops_size() might change to a very large number,
@@ -722,6 +910,7 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
   OpReply* reply = (OpReply*)singleOp->reply_ptr();
   rocksdb::WriteOptions wo = rocksdb::WriteOptions();
   wo.disableWAL = false;
+  wo.sync = RubbleWalSyncEnabled();
   int iterations = 0;
   int record_cnt;
   rocksdb::ReadOptions ro = rocksdb::ReadOptions(/*verify_checksums*/true, /*fill_cache*/true);
@@ -778,7 +967,13 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
       
       break;
     case rubble::PUT:
+    {
+      uint64_t put_start_ns = RubbleNowNs();
       s = PutWithWriteGuard(wo, singleOp->key(), singleOp->value());
+      uint64_t put_end_ns = RubbleNowNs();
+      RubbleBreakdownLog("db_node", RubbleNodeRole(is_head_, is_tail_),
+                         "server_put", (Op*)singleOp->op_ptr(), singleOp,
+                         put_start_ns, put_end_ns);
       assert(s.get_target_mem_id() != 0);
       w_op_counter_.fetch_add(1);
       if (!s.ok()) {
@@ -823,16 +1018,28 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
         }  
       }
       break;
+    }
 
     case rubble::UPDATE:
+    {
+      uint64_t get_start_ns = RubbleNowNs();
       s = db_->Get(rocksdb::ReadOptions(/*verify_checksums*/true, /*fill_cache*/true), singleOp->key(), &value);
+      uint64_t get_end_ns = RubbleNowNs();
+      RubbleBreakdownLog("db_node", RubbleNodeRole(is_head_, is_tail_),
+                         "server_update_get", (Op*)singleOp->op_ptr(), singleOp,
+                         get_start_ns, get_end_ns);
       r_op_counter_.fetch_add(1);
       if (!s.ok()) {
         RUBBLE_LOG_ERROR(logger_, "Get Failed : %s \n", s.ToString().c_str());
         assert(false);
       }
 
+      uint64_t put_start_ns = RubbleNowNs();
       s = PutWithWriteGuard(wo, singleOp->key(), singleOp->value());
+      uint64_t put_end_ns = RubbleNowNs();
+      RubbleBreakdownLog("db_node", RubbleNodeRole(is_head_, is_tail_),
+                         "server_put", (Op*)singleOp->op_ptr(), singleOp,
+                         put_start_ns, put_end_ns);
       assert(s.get_target_mem_id() != 0);
       w_op_counter_.fetch_add(1);
       if (!s.ok()) {
@@ -870,6 +1077,7 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
       }
 
       break;
+    }
 
     default:
       std::cerr << "Unsupported Operation \n";
@@ -911,7 +1119,13 @@ void RubbleKvServiceImpl::PostProcessing(SingleOp* singleOp, Forwarder* forwarde
   // }
 
   if (is_tail_) {
+    RubbleCopyTraceSpansToReply(request, reply);
+    uint64_t reply_start_ns = RubbleNowNs();
     reply_client->SendReply(*reply);
+    uint64_t reply_end_ns = RubbleNowNs();
+    RubbleBreakdownLog("db_node", RubbleNodeRole(is_head_, is_tail_),
+                       "server_tail_reply", request, singleOp,
+                       reply_start_ns, reply_end_ns);
   } else {
     // if(piggyback_edits_ && is_rubble_ && is_head_) {
     //   std::vector<std::string> edits;
@@ -929,8 +1143,13 @@ void RubbleKvServiceImpl::PostProcessing(SingleOp* singleOp, Forwarder* forwarde
     //     request->set_has_edits(false);
     //   }
     // }
+    uint64_t forward_start_ns = RubbleNowNs();
     ForwardMemtableBoundaries(request, forwarder);
     forwarder->Forward(*request);
+    uint64_t forward_end_ns = RubbleNowNs();
+    RubbleBreakdownLog("db_node", RubbleNodeRole(is_head_, is_tail_),
+                       "server_forward_downstream", request, singleOp,
+                       forward_start_ns, forward_end_ns);
     // OpReply forward_reply;
     // forwarder->ReadReply(&forward_reply);
 
