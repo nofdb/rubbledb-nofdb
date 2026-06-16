@@ -365,23 +365,27 @@ public class DBWrapper extends DB {
         && (breakdownSampleLimit <= 0 || opId <= breakdownSampleLimit);
   }
 
-  private String breakdownMetaSuffix(String clockDomain, String nodeId, String processId,
-                                     long refStartNs, long refEndNs,
-                                     long offsetToClientNs, long offsetErrorNs,
-                                     String targetAddr) {
-    return "\t" + clockDomain
-        + "\t" + nodeId
-        + "\t" + processId
-        + "\t" + refStartNs
+  private String breakdownTimingSuffix(long refStartNs, long refEndNs,
+                                       long offsetToClientNs, long offsetErrorNs,
+                                       String targetAddr) {
+    return "\t" + refStartNs
         + "\t" + refEndNs
         + "\t" + offsetToClientNs
         + "\t" + offsetErrorNs
         + "\t" + sanitizeFilePart(targetAddr == null ? "" : targetAddr);
   }
 
+  private String breakdownMetaSuffix(String clockDomain, String nodeId, String processId,
+                                     String timingSuffix) {
+    return "\t" + clockDomain
+        + "\t" + nodeId
+        + "\t" + processId
+        + timingSuffix;
+  }
+
   private String localBreakdownMetaSuffix() {
     return breakdownMetaSuffix(breakdownClockDomain, breakdownNodeId, breakdownProcessId,
-        0L, 0L, 0L, 0L, "");
+        breakdownTimingSuffix(0L, 0L, 0L, 0L, ""));
   }
 
   private void logBreakdown(String event, BatchTrace trace, int shardIdx, boolean isWrite,
@@ -453,7 +457,7 @@ public class DBWrapper extends DB {
           + "\t" + span.getEndNs()
           + "\t" + durationNs
           + breakdownMetaSuffix(span.getClockDomain(), span.getNodeId(),
-              span.getProcessId(), 0L, 0L, 0L, 0L, "")
+              span.getProcessId(), breakdownTimingSuffix(0L, 0L, 0L, 0L, ""))
           + "\n");
     }
   }
@@ -482,8 +486,8 @@ public class DBWrapper extends DB {
         + "\t" + remoteSendNs
         + "\t" + Math.max(0L, remoteSendNs - remoteReceiveNs)
         + breakdownMetaSuffix(reply.getClockDomain(), reply.getNodeId(),
-            reply.getProcessId(), refStartNs, refEndNs, remoteMinusClientNs,
-            errorBoundNs, targetAddr)
+            reply.getProcessId(), breakdownTimingSuffix(refStartNs, refEndNs,
+                remoteMinusClientNs, errorBoundNs, targetAddr))
         + "\n");
   }
 
