@@ -249,6 +249,43 @@ int SstSlotSizeClass(uint64_t file_size, uint64_t target_file_size_base,
 
 }  // namespace
 
+void RubbleCaptureAndAttachPrimaryBoundary(SingleOp* single_op,
+                                           uint64_t target_mem_id) {
+  std::lock_guard<std::mutex> lk{rocksdb::g_mem_op_cnt_mtx};
+
+  if (rocksdb::g_mem_op_cnt != 0 && rocksdb::g_mem_id != 0) {
+    uint64_t sealed_mem_id = rocksdb::g_mem_id - 1;
+    primary_op_cnt_map[sealed_mem_id] = rocksdb::g_mem_op_cnt;
+    if (RubbleDiagEnabled()) {
+      std::cerr << "[Rubble handoff] captured primary boundary"
+                << " sealed_mem_id=" << sealed_mem_id
+                << " sealed_mem_op_count=" << rocksdb::g_mem_op_cnt
+                << " next_mem_id=" << rocksdb::g_mem_id << std::endl;
+    }
+    rocksdb::g_mem_op_cnt = 0;
+    rocksdb::g_mem_id = 0;
+  }
+
+  if (target_mem_id <= 1) {
+    return;
+  }
+
+  uint64_t sealed_mem_id = target_mem_id - 1;
+  auto it = primary_op_cnt_map.find(sealed_mem_id);
+  if (it == primary_op_cnt_map.end()) {
+    return;
+  }
+
+  single_op->set_mem_op_cnt(it->second);
+  if (RubbleDiagEnabled()) {
+    std::cerr << "[Rubble handoff] attach primary boundary"
+              << " sealed_mem_id=" << sealed_mem_id
+              << " sealed_mem_op_count=" << it->second
+              << " next_mem_id=" << target_mem_id << std::endl;
+  }
+  primary_op_cnt_map.erase(it);
+}
+
 void PrintStatus(RubbleKvServiceImpl *srv) {
   if (!RubbleDiagEnabled()) {
     return;
@@ -635,6 +672,13 @@ void RubbleKvServiceImpl::ApplyMemtableBoundary(uint64_t sealed_mem_id,
     std::lock_guard<std::mutex> op_buffer_lk{*db_options_->op_buffer_mu};
     db_options_->op_buffer_cv->notify_all();
   }
+
+  if (RubbleDiagEnabled()) {
+    std::cerr << "[Rubble handoff] applied boundary"
+              << " sealed_mem_id=" << sealed_mem_id
+              << " sealed_mem_op_count=" << sealed_mem_op_count
+              << " next_mem_id=" << next_mem_id << std::endl;
+  }
 }
 
 void RubbleKvServiceImpl::ForwardMemtableBoundaries(const Op* op,
@@ -665,6 +709,13 @@ void RubbleKvServiceImpl::ForwardMemtableBoundaries(const Op* op,
     boundary.set_sealed_mem_id(sealed_mem_id);
     boundary.set_sealed_mem_op_count(single_op.mem_op_cnt());
     boundary.set_next_mem_id(next_mem_id);
+    if (RubbleDiagEnabled()) {
+      std::cerr << "[Rubble handoff] forward boundary"
+                << " sealed_mem_id=" << sealed_mem_id
+                << " sealed_mem_op_count=" << single_op.mem_op_cnt()
+                << " next_mem_id=" << next_mem_id
+                << " request_id=" << op->id() << std::endl;
+    }
     forwarder->Forward(boundary);
   }
 }
@@ -997,18 +1048,7 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
       if (is_rubble_ && is_head_) {
         assert(singleOp->target_mem_id() == 0);
         singleOp->set_target_mem_id(s.get_target_mem_id());
-        // std::cout << "id: " << singleOp->target_mem_id() << std::endl;
-        {
-          std::lock_guard<std::mutex> lk{rocksdb::g_mem_op_cnt_mtx};
-          if (rocksdb::g_mem_op_cnt != 0 &&
-              s.get_target_mem_id() == rocksdb::g_mem_id) {
-            // std::cout << "[rubble_sync_server] set " << s.get_target_mem_id() - 1 << " 's mem_op_cnt " << rocksdb::g_mem_op_cnt << std::endl;
-            singleOp->set_mem_op_cnt(rocksdb::g_mem_op_cnt);
-            rocksdb::g_mem_op_cnt = 0;
-            rocksdb::g_mem_id = 0;
-            // std::cout << "[rubble_sync_server] set g_mem_op_cnt to 0\n";
-          }
-        }
+        RubbleCaptureAndAttachPrimaryBoundary(singleOp, s.get_target_mem_id());
       }
 
       if (is_tail_) {
@@ -1058,17 +1098,7 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
       if (is_rubble_ && is_head_) {
         assert(singleOp->target_mem_id() == 0);
         singleOp->set_target_mem_id(s.get_target_mem_id());
-        // std::cout << "id: " << singleOp->target_mem_id() << std::endl;
-        {
-          std::lock_guard<std::mutex> lk{rocksdb::g_mem_op_cnt_mtx};
-          if (rocksdb::g_mem_op_cnt != 0 &&
-              s.get_target_mem_id() == rocksdb::g_mem_id) {
-            // std::cout << "set " << s.get_target_mem_id() - 1 << " 's mem_op_cnt " << rocksdb::g_mem_op_cnt << std::endl;
-            singleOp->set_mem_op_cnt(rocksdb::g_mem_op_cnt);
-            rocksdb::g_mem_op_cnt = 0;
-            rocksdb::g_mem_id = 0;
-          }
-        }
+        RubbleCaptureAndAttachPrimaryBoundary(singleOp, s.get_target_mem_id());
       }
 
       if (is_tail_) { 
