@@ -5,6 +5,8 @@
 
 #include "monitoring/instrumented_mutex.h"
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 
 #include "monitoring/perf_context_imp.h"
@@ -14,11 +16,26 @@
 namespace ROCKSDB_NAMESPACE {
 namespace {
 #ifndef NPERF_CONTEXT
+constexpr size_t kRegisteredStatsSlots = 64;
+std::array<std::atomic<Statistics*>, kRegisteredStatsSlots> registered_stats;
+
+bool is_registered_stats(Statistics* stats) {
+  if (stats == nullptr) {
+    return false;
+  }
+  for (const auto& slot : registered_stats) {
+    if (slot.load(std::memory_order_acquire) == stats) {
+      return true;
+    }
+  }
+  return false;
+}
+
 Statistics* stats_for_report(Env* env, Statistics* stats) {
-  // RubbleDB can leave secondary DB mutexes with a stale low-address stats
-  // pointer after applying remote version edits. Treat it as no statistics so
-  // mutex instrumentation never takes down the data path.
-  if (reinterpret_cast<uintptr_t>(stats) < 4096) {
+  // RubbleDB can leave secondary DB mutex instrumentation with a stale stats
+  // pointer after applying remote version edits. Only dereference pointers that
+  // were observed during mutex construction.
+  if (!is_registered_stats(stats)) {
     return nullptr;
   }
   if (env != nullptr && stats != nullptr &&
@@ -30,6 +47,27 @@ Statistics* stats_for_report(Env* env, Statistics* stats) {
 }
 #endif  // NPERF_CONTEXT
 }  // namespace
+
+void RegisterStatsForMutexInstrumentation(Statistics* stats) {
+#ifndef NPERF_CONTEXT
+  if (stats == nullptr) {
+    return;
+  }
+  for (auto& slot : registered_stats) {
+    Statistics* current = slot.load(std::memory_order_acquire);
+    if (current == stats) {
+      return;
+    }
+    if (current == nullptr &&
+        slot.compare_exchange_strong(current, stats, std::memory_order_acq_rel,
+                                     std::memory_order_acquire)) {
+      return;
+    }
+  }
+#else
+  (void)stats;
+#endif
+}
 
 void InstrumentedMutex::Lock() {
   PERF_CONDITIONAL_TIMER_FOR_MUTEX_GUARD(

@@ -15,6 +15,8 @@
 namespace ROCKSDB_NAMESPACE {
 class InstrumentedCondVar;
 
+void RegisterStatsForMutexInstrumentation(Statistics* stats);
+
 // A wrapper class for port::Mutex that provides additional layer
 // for collecting stats and instrumentation.
 class InstrumentedMutex {
@@ -27,7 +29,9 @@ class InstrumentedMutex {
       Statistics* stats, Env* env,
       int stats_code, bool adaptive = false)
       : mutex_(adaptive), stats_(stats), env_(env),
-        stats_code_(stats_code) {}
+        stats_code_(stats_code) {
+    RegisterStatsForMutexInstrumentation(stats);
+  }
 
   void Lock();
 
