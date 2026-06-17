@@ -160,8 +160,6 @@ class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
                                uint64_t sealed_mem_op_count,
                                uint64_t next_mem_id);
 
-    void ForwardMemtableBoundaries(const Op* op, Forwarder* forwarder);
-
     // actually handle an op request
     void HandleOp(Op* op, OpReply* reply,
                   Forwarder* forwarder, ReplyClient* reply_client,

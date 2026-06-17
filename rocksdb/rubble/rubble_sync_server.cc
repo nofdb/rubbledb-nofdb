@@ -681,45 +681,6 @@ void RubbleKvServiceImpl::ApplyMemtableBoundary(uint64_t sealed_mem_id,
   }
 }
 
-void RubbleKvServiceImpl::ForwardMemtableBoundaries(const Op* op,
-                                                    Forwarder* forwarder) {
-  if (!is_rubble_ || !is_head_ || forwarder == nullptr) {
-    return;
-  }
-
-  std::set<uint64_t> forwarded;
-  for (int i = 0; i < op->ops_size(); i++) {
-    const SingleOp& single_op = op->ops(i);
-    if (single_op.mem_op_cnt() == 0 || single_op.target_mem_id() == 0) {
-      continue;
-    }
-
-    uint64_t next_mem_id = single_op.target_mem_id();
-    uint64_t sealed_mem_id = next_mem_id - 1;
-    if (!forwarded.insert(sealed_mem_id).second) {
-      continue;
-    }
-
-    Op boundary;
-    boundary.set_op_kind(rubble::OP_MEMTABLE_BOUNDARY);
-    boundary.set_shard_idx(op->shard_idx());
-    boundary.set_client_idx(op->client_idx());
-    boundary.set_time(op->time());
-    boundary.set_id(op->id());
-    boundary.set_sealed_mem_id(sealed_mem_id);
-    boundary.set_sealed_mem_op_count(single_op.mem_op_cnt());
-    boundary.set_next_mem_id(next_mem_id);
-    if (RubbleDiagEnabled()) {
-      std::cerr << "[Rubble handoff] forward boundary"
-                << " sealed_mem_id=" << sealed_mem_id
-                << " sealed_mem_op_count=" << single_op.mem_op_cnt()
-                << " next_mem_id=" << next_mem_id
-                << " request_id=" << op->id() << std::endl;
-    }
-    forwarder->Forward(boundary);
-  }
-}
-
 bool RubbleKvServiceImpl::is_ooo_write(SingleOp* singleOp) {
   if (!is_rubble_ || is_head_) {
     return false;
@@ -1182,7 +1143,6 @@ void RubbleKvServiceImpl::PostProcessing(SingleOp* singleOp, Forwarder* forwarde
     //   }
     // }
     uint64_t forward_start_ns = RubbleNowNs();
-    ForwardMemtableBoundaries(request, forwarder);
     forwarder->Forward(*request);
     uint64_t forward_end_ns = RubbleNowNs();
     RubbleBreakdownLog("db_node", RubbleNodeRole(is_head_, is_tail_),
