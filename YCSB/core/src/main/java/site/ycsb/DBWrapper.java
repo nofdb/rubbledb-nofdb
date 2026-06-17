@@ -112,6 +112,7 @@ public class DBWrapper extends DB {
   private volatile boolean channelClosing = false;
   private CoreWorkload workload;
   private boolean breakdownEnabled;
+  private long breakdownSampleStartOp;
   private long breakdownSampleLimit;
   private String breakdownPhase = "unknown";
   private int breakdownTimeSyncSamples;
@@ -319,6 +320,11 @@ public class DBWrapper extends DB {
   private void initBreakdownLogger() {
     breakdownEnabled = rubbleBoolProperty(getProperties(), "rubble.latency.breakdown",
         "RUBBLE_LATENCY_BREAKDOWN", false);
+    breakdownSampleStartOp = rubbleLongProperty(getProperties(), "rubble.breakdown.sample.start.op",
+        "RUBBLE_BREAKDOWN_SAMPLE_START_OP", 1L);
+    if (breakdownSampleStartOp < 1L) {
+      breakdownSampleStartOp = 1L;
+    }
     breakdownSampleLimit = rubbleLongProperty(getProperties(), "rubble.breakdown.sample.limit",
         "RUBBLE_BREAKDOWN_SAMPLE_LIMIT", 0L);
     breakdownPhase = rubbleStringProperty(getProperties(), "rubble.phase", "RUBBLE_PHASE", "unknown");
@@ -355,14 +361,20 @@ public class DBWrapper extends DB {
 
     if (LOG_RUBBLE_BREAKDOWN_CONFIG.compareAndSet(false, true)) {
       System.err.println("DBWrapper: RubbleDB latency breakdown enabled=" + breakdownEnabled
+          + " sample_start_op=" + breakdownSampleStartOp
           + " sample_limit=" + breakdownSampleLimit
           + " phase=" + breakdownPhase);
     }
   }
 
   private boolean shouldLogBreakdown(int opId) {
-    return breakdownEnabled && opId >= 0
-        && (breakdownSampleLimit <= 0 || opId <= breakdownSampleLimit);
+    if (!breakdownEnabled || opId < breakdownSampleStartOp) {
+      return false;
+    }
+    if (breakdownSampleLimit <= 0) {
+      return true;
+    }
+    return opId < breakdownSampleStartOp + breakdownSampleLimit;
   }
 
   private String breakdownTimingSuffix(long refStartNs, long refEndNs,

@@ -30,6 +30,7 @@ RUBBLE_STATUS_INTERVAL_MS="${RUBBLE_STATUS_INTERVAL_MS:-5000}"
 RUBBLE_SLOW_PUT_MS="${RUBBLE_SLOW_PUT_MS:-5000}"
 RUBBLE_WAL_SYNC="${RUBBLE_WAL_SYNC:-0}"
 RUBBLE_LATENCY_BREAKDOWN="${RUBBLE_LATENCY_BREAKDOWN:-0}"
+RUBBLE_BREAKDOWN_SAMPLE_START_OP="${RUBBLE_BREAKDOWN_SAMPLE_START_OP:-1}"
 RUBBLE_BREAKDOWN_SAMPLE_LIMIT="${RUBBLE_BREAKDOWN_SAMPLE_LIMIT:-0}"
 RUBBLE_TIME_SYNC_SAMPLES="${RUBBLE_TIME_SYNC_SAMPLES:-9}"
 RUBBLE_PHASE="${RUBBLE_PHASE:-${phase}}"
@@ -56,7 +57,7 @@ echo "[rubbledb-eval] phase=${phase} workload=${workload} mode=${mode} rf=${rf} 
 echo "[rubbledb-eval] recordcount=${RUBBLE_YCSB_RECORD_COUNT:-workload_default} operationcount=${RUBBLE_YCSB_OPERATION_COUNT:-workload_default} reply_timeout_ms=${RUBBLE_REPLY_TIMEOUT_MS}"
 echo "[rubbledb-eval] recovery_enabled=${RUBBLE_RECOVERY_ENABLED:-false} client_ip=${RUBBLE_CLIENT_IP} node_ips=${RUBBLE_NODE_IPS}"
 echo "[rubbledb-eval] diag=${RUBBLE_DIAG} status_interval_ms=${RUBBLE_STATUS_INTERVAL_MS} slow_put_ms=${RUBBLE_SLOW_PUT_MS}"
-echo "[rubbledb-eval] wal_sync=${RUBBLE_WAL_SYNC} latency_breakdown=${RUBBLE_LATENCY_BREAKDOWN} breakdown_sample_limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} time_sync_samples=${RUBBLE_TIME_SYNC_SAMPLES}"
+echo "[rubbledb-eval] wal_sync=${RUBBLE_WAL_SYNC} latency_breakdown=${RUBBLE_LATENCY_BREAKDOWN} breakdown_sample_start_op=${RUBBLE_BREAKDOWN_SAMPLE_START_OP} breakdown_sample_limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} time_sync_samples=${RUBBLE_TIME_SYNC_SAMPLES}"
 
 replicator_port=50040
 shard_port=50050
@@ -82,7 +83,7 @@ rubble_server_ip()
 rubble_remote_env()
 {
     local local_ip=$1
-    printf 'env RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_LOCAL_IP=%q RUBBLE_REPLICATOR_ADDR=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q RUBBLE_DIAG=%q RUBBLE_STATUS_INTERVAL_MS=%q RUBBLE_SLOW_PUT_MS=%q RUBBLE_WAL_SYNC=%q RUBBLE_LATENCY_BREAKDOWN=%q RUBBLE_BREAKDOWN_DIR=%q RUBBLE_BREAKDOWN_SAMPLE_LIMIT=%q RUBBLE_PHASE=%q ' \
+    printf 'env RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_LOCAL_IP=%q RUBBLE_REPLICATOR_ADDR=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q RUBBLE_DIAG=%q RUBBLE_STATUS_INTERVAL_MS=%q RUBBLE_SLOW_PUT_MS=%q RUBBLE_WAL_SYNC=%q RUBBLE_LATENCY_BREAKDOWN=%q RUBBLE_BREAKDOWN_DIR=%q RUBBLE_BREAKDOWN_SAMPLE_START_OP=%q RUBBLE_BREAKDOWN_SAMPLE_LIMIT=%q RUBBLE_PHASE=%q ' \
         "$RUBBLE_CLIENT_IP" \
         "$RUBBLE_NODE_IPS" \
         "$RUBBLE_RF" \
@@ -98,6 +99,7 @@ rubble_remote_env()
         "$RUBBLE_WAL_SYNC" \
         "$RUBBLE_LATENCY_BREAKDOWN" \
         "$RUBBLE_BREAKDOWN_DIR" \
+        "$RUBBLE_BREAKDOWN_SAMPLE_START_OP" \
         "$RUBBLE_BREAKDOWN_SAMPLE_LIMIT" \
         "$RUBBLE_PHASE"
 }
@@ -244,6 +246,7 @@ start_replicator()
         -p rubble.recovery.enabled=${RUBBLE_RECOVERY_ENABLED:-false} \
         -p rubble.latency.breakdown=${RUBBLE_LATENCY_BREAKDOWN} \
         -p rubble.breakdown.dir=${RUBBLE_BREAKDOWN_DIR} \
+        -p rubble.breakdown.sample.start.op=${RUBBLE_BREAKDOWN_SAMPLE_START_OP} \
         -p rubble.breakdown.sample.limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} \
         -p rubble.phase=${RUBBLE_PHASE} > replicator.out 2>&1 &
     echo $! > replicator.pid
@@ -266,7 +269,7 @@ record_stats()
 
 assemble_args()
 {
-    local arg="-p shard=${shard_num} -p client=${client_num} -p rubble.node.ips=${RUBBLE_NODE_IPS} -p rubble.replicator.addr=${RUBBLE_CLIENT_IP}:${replicator_port} -p rubble.shard.port.base=${shard_port} -p rubble.latency.breakdown=${RUBBLE_LATENCY_BREAKDOWN} -p rubble.breakdown.dir=${RUBBLE_BREAKDOWN_DIR} -p rubble.breakdown.sample.limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} -p rubble.time.sync.samples=${RUBBLE_TIME_SYNC_SAMPLES} -p rubble.phase=${RUBBLE_PHASE} "
+    local arg="-p shard=${shard_num} -p client=${client_num} -p rubble.node.ips=${RUBBLE_NODE_IPS} -p rubble.replicator.addr=${RUBBLE_CLIENT_IP}:${replicator_port} -p rubble.shard.port.base=${shard_port} -p rubble.latency.breakdown=${RUBBLE_LATENCY_BREAKDOWN} -p rubble.breakdown.dir=${RUBBLE_BREAKDOWN_DIR} -p rubble.breakdown.sample.start.op=${RUBBLE_BREAKDOWN_SAMPLE_START_OP} -p rubble.breakdown.sample.limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} -p rubble.time.sync.samples=${RUBBLE_TIME_SYNC_SAMPLES} -p rubble.phase=${RUBBLE_PHASE} "
     for (( i=0; i<${shard_num}; i++ ))
     do
         local port=$(($shard_port + $i))

@@ -125,8 +125,15 @@ bool RubbleBreakdownShouldLog(int64_t op_id) {
   if (op_id < 0) {
     return false;
   }
+  uint64_t start_op = RubbleEnvU64("RUBBLE_BREAKDOWN_SAMPLE_START_OP", 1);
+  if (start_op < 1) {
+    start_op = 1;
+  }
+  if (static_cast<uint64_t>(op_id) < start_op) {
+    return false;
+  }
   uint64_t limit = RubbleEnvU64("RUBBLE_BREAKDOWN_SAMPLE_LIMIT", 0);
-  return limit == 0 || static_cast<uint64_t>(op_id) <= limit;
+  return limit == 0 || static_cast<uint64_t>(op_id) < start_op + limit;
 }
 
 void RubbleAddTraceSpan(Op* request, const char* source, const char* role,

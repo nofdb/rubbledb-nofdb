@@ -72,6 +72,7 @@ public class Replicator {
   private static final Object BREAKDOWN_LOCK = new Object();
   private static boolean breakdownConfigured = false;
   private static boolean breakdownEnabled = false;
+  private static long breakdownSampleStartOp = 1L;
   private static long breakdownSampleLimit = 0L;
   private static String breakdownPhase = "unknown";
   private static String breakdownClockDomain = "unknown";
@@ -123,6 +124,11 @@ public class Replicator {
       breakdownConfigured = true;
       breakdownEnabled = boolValue(propertyOrEnv("rubble.latency.breakdown",
           "RUBBLE_LATENCY_BREAKDOWN", "false"));
+      breakdownSampleStartOp = longPropertyOrEnv("rubble.breakdown.sample.start.op",
+          "RUBBLE_BREAKDOWN_SAMPLE_START_OP", 1L);
+      if (breakdownSampleStartOp < 1L) {
+        breakdownSampleStartOp = 1L;
+      }
       breakdownSampleLimit = longPropertyOrEnv("rubble.breakdown.sample.limit",
           "RUBBLE_BREAKDOWN_SAMPLE_LIMIT", 0L);
       breakdownPhase = propertyOrEnv("rubble.phase", "RUBBLE_PHASE", "unknown");
@@ -145,8 +151,8 @@ public class Replicator {
             + "op_type\tkey_hash\tstart_ns\tend_ns\tduration_ns\tclock_domain\tnode_id\tprocess_id\t"
             + "ref_start_ns\tref_end_ns\toffset_to_client_ns\toffset_error_ns\ttarget_addr\n");
         breakdownWriter.flush();
-        LOGGER.info("RubbleDB latency breakdown enabled sample_limit={} phase={}",
-            breakdownSampleLimit, breakdownPhase);
+        LOGGER.info("RubbleDB latency breakdown enabled sample_start_op={} sample_limit={} phase={}",
+            breakdownSampleStartOp, breakdownSampleLimit, breakdownPhase);
       } catch (IOException e) {
         breakdownEnabled = false;
         LOGGER.warn("Failed to initialize RubbleDB replicator latency breakdown logger", e);
@@ -155,8 +161,13 @@ public class Replicator {
   }
 
   private static boolean shouldLogBreakdown(int opId) {
-    return breakdownEnabled && opId >= 0
-        && (breakdownSampleLimit <= 0 || opId <= breakdownSampleLimit);
+    if (!breakdownEnabled || opId < breakdownSampleStartOp) {
+      return false;
+    }
+    if (breakdownSampleLimit <= 0) {
+      return true;
+    }
+    return opId < breakdownSampleStartOp + breakdownSampleLimit;
   }
 
   private static TraceSpan traceSpan(String source, String role, String event,
