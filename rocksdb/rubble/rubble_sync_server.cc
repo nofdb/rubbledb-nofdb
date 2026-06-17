@@ -229,6 +229,7 @@ void RubbleBreakdownLog(const char* source, const char* role,
       << '\t' << RubbleProcessId()
       << "\t0\t0\t0\t0\t"
       << '\n';
+  out.flush();
 }
 
 int SstSlotSizeClass(uint64_t file_size, uint64_t target_file_size_base,
