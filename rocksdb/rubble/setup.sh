@@ -17,7 +17,17 @@ if [ $# -lt 6 ]; then
     exit
 fi
 
-ssh_arg="-o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o ServerAliveInterval=30"
+ssh_arg="${RUBBLE_SETUP_SSH_OPTS:--o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o ServerAliveInterval=30}"
+if [ -n "${RUBBLE_SSH_IDENTITY_FILE:-}" ] && [ -f "${RUBBLE_SSH_IDENTITY_FILE}" ]; then
+    ssh_arg="${ssh_arg} -i ${RUBBLE_SSH_IDENTITY_FILE} -o IdentitiesOnly=yes"
+fi
+RUBBLE_SSH_PUBLIC_KEY="${RUBBLE_SSH_PUBLIC_KEY:-}"
+if [ -z "${RUBBLE_SSH_PUBLIC_KEY}" ] && [ -n "${RUBBLE_SSH_IDENTITY_FILE:-}" ] && [ -f "${RUBBLE_SSH_IDENTITY_FILE}.pub" ]; then
+    RUBBLE_SSH_PUBLIC_KEY="${RUBBLE_SSH_IDENTITY_FILE}.pub"
+fi
+if [ -z "${RUBBLE_SSH_PUBLIC_KEY}" ]; then
+    RUBBLE_SSH_PUBLIC_KEY="${HOME}/.ssh/id_rsa.pub"
+fi
 ssh_down=255
 ssh_up=0
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -89,12 +99,27 @@ ssh_root_retry() {
 # Step 1: configure SSH keys on each node
 log=">> key_setup.log 2>&1"
 if [ "${start_from_step}" -le 1 ]; then
+    if [ ! -f "${RUBBLE_SSH_PUBLIC_KEY}" ]; then
+        echo "Missing RubbleDB SSH public key: ${RUBBLE_SSH_PUBLIC_KEY}" >&2
+        exit 1
+    fi
     for ip in $@
     do
-        scp $ssh_arg ~/.ssh/id_rsa.pub $username@$ip:~/
+        scp $ssh_arg "${RUBBLE_SSH_PUBLIC_KEY}" $username@$ip:~/rubble_root_authorized_key.pub
         scp $ssh_arg "${SCRIPT_DIR}/setup-keys.sh" $username@$ip:~/
         ssh $ssh_arg $username@$ip "sudo bash setup-keys.sh ${log}"
-        ssh $ssh_arg $username@$ip "sudo bash -c \"cat ~/id_rsa.pub >> /root/.ssh/authorized_keys\""
+        ssh $ssh_arg $username@$ip "
+            set -e
+            user_home=\$(getent passwd ${username} | cut -d: -f6)
+            pub_file=\"\${user_home}/rubble_root_authorized_key.pub\"
+            sudo install -d -m 700 /root/.ssh
+            sudo touch /root/.ssh/authorized_keys
+            sudo chmod 600 /root/.ssh/authorized_keys
+            if ! sudo grep -qxF \"\$(cat \"\${pub_file}\")\" /root/.ssh/authorized_keys; then
+                cat \"\${pub_file}\" | sudo tee -a /root/.ssh/authorized_keys >/dev/null
+            fi
+            sudo chmod 600 /root/.ssh/authorized_keys
+        "
     done
 fi
 

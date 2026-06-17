@@ -63,8 +63,8 @@ replicator_port=50040
 shard_port=50050
 rubble_dir="/mnt/data/rocksdb/rubble"
 # add ssh args
-ssh_arg="-o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -Tq"
-scp_arg="-o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -q"
+ssh_arg="${RUBBLE_SSH_OPTS:--o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -Tq}"
+scp_arg="${RUBBLE_SCP_OPTS:-${RUBBLE_SSH_OPTS:--o ConnectTimeout=10 -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -q}}"
 
 # 添加 outputs 目录
 output_dir="/users/${username}/outputs"
