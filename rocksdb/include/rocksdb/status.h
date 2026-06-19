@@ -34,7 +34,12 @@ namespace ROCKSDB_NAMESPACE {
 class Status {
  public:
   // Create a success status.
-  Status() : code_(kOk), subcode_(kNone), sev_(kNoError), state_(nullptr) {}
+  Status()
+      : code_(kOk),
+        subcode_(kNone),
+        sev_(kNoError),
+        state_(nullptr),
+        target_mem_id_(0) {}
   ~Status() {
 #ifdef ROCKSDB_ASSERT_STATUS_CHECKED
     if (!checked_) {
@@ -504,7 +509,7 @@ class Status {
 
   void set_target_mem_id(uint64_t id);
 
-  uint64_t get_target_mem_id();
+  uint64_t get_target_mem_id() const;
 
  protected:
   // A nullptr state_ (which is always the case for OK) means the message
@@ -522,7 +527,11 @@ class Status {
 #endif  // ROCKSDB_ASSERT_STATUS_CHECKED
 
   explicit Status(Code _code, SubCode _subcode = kNone)
-      : code_(_code), subcode_(_subcode), sev_(kNoError), state_(nullptr) {}
+      : code_(_code),
+        subcode_(_subcode),
+        sev_(kNoError),
+        state_(nullptr),
+        target_mem_id_(0) {}
 
   Status(Code _code, SubCode _subcode, const Slice& msg, const Slice& msg2);
   Status(Code _code, const Slice& msg, const Slice& msg2)

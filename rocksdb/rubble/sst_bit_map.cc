@@ -241,7 +241,20 @@ void SstBitMap::FreeSlot(std::set<uint64_t> file_nums, int rid, bool notify) {
     std::lock_guard<std::mutex> lk{mu_};
 
     for (uint64_t file_num : file_nums) {
-        int slot_num = file_slots_[file_num];
+        auto file_slot_it = file_slots_.find(file_num);
+        if (file_slot_it == file_slots_.end()) {
+            std::cerr << "[sst bitmap] ignore free for unknown file "
+                      << file_num << std::endl;
+            continue;
+        }
+
+        int slot_num = file_slot_it->second;
+        if (slot_num < 0 || slot_num >= static_cast<int>(slot_usage_.size())) {
+            std::cerr << "[sst bitmap] ignore free for invalid slot "
+                      << slot_num << " file " << file_num << std::endl;
+            file_slots_.erase(file_slot_it);
+            continue;
+        }
         // assert(slot_usage_[slot_num] == 1 || slot_usage_[slot_num] == 2);
         slot_usage_[slot_num] &= ~(1 << rid);
 
@@ -256,7 +269,7 @@ void SstBitMap::FreeSlot(std::set<uint64_t> file_nums, int rid, bool notify) {
             int idx = slot_num <= size_ ? 0 : ((slot_num - size_ - 1) /num_big_slots_  + 1 );
             num_slots_taken_[idx]--;
             slots_[slot_num] = 0;
-            file_slots_.erase(file_num);
+            file_slots_.erase(file_slot_it);
 
             // std::cout << "[sst bitmap] " << "successfully free slot " << slot_num << " of file " << file_num << std::endl;   
         }
@@ -272,16 +285,22 @@ void SstBitMap::FreeSlot(std::set<uint64_t> file_nums, int rid, bool notify) {
 uint64_t SstBitMap::GetSlotFileNum(int slot_num){
     std::lock_guard<std::mutex> lk{mu_};
     // why this assert here? what about big slots
-    assert(slot_num <= size_);
+    if (slot_num < 0 || slot_num >= static_cast<int>(slots_.size())) {
+        std::cerr << "[sst bitmap] unknown file for invalid slot "
+                  << slot_num << std::endl;
+        return 0;
+    }
+    assert(slot_num < static_cast<int>(slots_.size()));
     return slots_[slot_num];
 }
 
 int SstBitMap::GetFileSlotNum(uint64_t file_num){
     std::lock_guard<std::mutex> lk{mu_};
-    if (file_slots_.count(file_num) == 0)
+    auto file_slot_it = file_slots_.find(file_num);
+    if (file_slot_it == file_slots_.end())
         return -1;
     // assert(file_slots_.find(file_num) != file_slots_.end());
-    return file_slots_[file_num];
+    return file_slot_it->second;
 }
 
 void SstBitMap::TakeSlot(uint64_t file_num, int slot_num, int times) {

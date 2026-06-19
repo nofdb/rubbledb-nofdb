@@ -5,6 +5,7 @@ set -x
 
 ROCKSDB_DIR="${RUBBLE_ROCKSDB_BUILD_DIR:-/mnt/data/rocksdb}"
 NUM_JOBS="${RUBBLE_BUILD_JOBS:-$(nproc)}"
+export CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-/root}"
 
 cd ${ROCKSDB_DIR}
 rm -rf cmake-build-debug CMakeCache.txt CMakeFiles cmake_install.cmake

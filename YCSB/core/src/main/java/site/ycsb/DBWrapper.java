@@ -689,7 +689,7 @@ public class DBWrapper extends DB {
 
       @Override
       public void onCompleted() {
-        if (opsdone.get() != opcount) {
+        if (!channelClosing && opsdone.get() != opcount) {
           needReInit = true;
           recordAsyncFailure(logString("replyObserver.onCompletedBeforeOpcount"), null);
         }

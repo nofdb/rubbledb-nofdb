@@ -328,8 +328,8 @@ void PrintStatus(RubbleKvServiceImpl *srv) {
     uint64_t now_ms = RubbleNowMs();
     uint64_t active_seq = srv->secondary_put_active_seq_.load();
     uint64_t put_start_ms = srv->secondary_put_start_ms_.load();
-    uint64_t guard_wait_start_ms = srv->secondary_put_guard_wait_start_ms_.load();
-    uint64_t guard_waiters = srv->secondary_put_guard_waiters_.load();
+    uint64_t writer_seq = srv->durable_writer_active_seq_.load();
+    uint64_t writer_start_ms = srv->durable_writer_start_ms_.load();
 
     std::cerr << "[Rubble diag]"
               << " is_head=" << srv->is_head_
@@ -353,9 +353,13 @@ void PrintStatus(RubbleKvServiceImpl *srv) {
                 << " secondary_put_ops=" << srv->secondary_put_mem_ops_.load()
                 << " secondary_put_target=" << srv->secondary_put_mem_target_.load();
     }
-    if (guard_waiters != 0 && guard_wait_start_ms != 0) {
-      std::cerr << " secondary_guard_waiters=" << guard_waiters
-                << " secondary_guard_wait_ms=" << (now_ms - guard_wait_start_ms);
+    if (writer_seq != 0 && writer_start_ms != 0) {
+      std::cerr << " durable_writer_seq=" << writer_seq
+                << " durable_writer_elapsed_ms=" << (now_ms - writer_start_ms);
+    }
+    uint64_t writer_depth = srv->durable_writer_queue_depth_.load();
+    if (writer_depth != 0) {
+      std::cerr << " durable_writer_queue=" << writer_depth;
     }
     std::cerr << std::endl;
     r_old = r_now;
@@ -383,6 +387,8 @@ RubbleKvServiceImpl::RubbleKvServiceImpl(rocksdb::DB* db)
        fs_(ioptions_->fs),
        bg_threads_handle_(this),
        status_thread_(PrintStatus, this) {
+        durable_writer_thread_ =
+            std::thread(&RubbleKvServiceImpl::DurableWriterLoop, this);
         status_thread_.detach();
         if(is_rubble_ && !is_head_) {
           std::cout << "init sync_service --- is_rubble: " << is_rubble_ << "; is_head: " << is_head_ << std::endl;
@@ -413,6 +419,14 @@ RubbleKvServiceImpl::RubbleKvServiceImpl(rocksdb::DB* db)
 
 RubbleKvServiceImpl::~RubbleKvServiceImpl(){
   std::cout << "Deconstruct RubbleKvServiceImpl\n";
+  {
+    std::lock_guard<std::mutex> lk{durable_writer_mu_};
+    durable_writer_shutdown_ = true;
+  }
+  durable_writer_cv_.notify_all();
+  if (durable_writer_thread_.joinable()) {
+    durable_writer_thread_.join();
+  }
   delete db_;
   for (std::map< std::thread::id, std::map< uint64_t, std::queue<SingleOp*> >* >::iterator it = buffers_.begin();
     it != buffers_.end(); it++) {
@@ -862,37 +876,148 @@ void RubbleKvServiceImpl::poll_op_buffer(Forwarder* forwarder, ReplyClient* repl
   }
 }
 
+rocksdb::Status RubbleKvServiceImpl::ExecuteQueuedPut(
+    const rocksdb::WriteOptions& options, const std::string& key,
+    const std::string& value, bool durable_ack) {
+  if (!durable_ack) {
+    return db_->Put(options, key, value);
+  }
+
+  PendingWrite request(durable_writer_next_seq_.fetch_add(1) + 1, options, key,
+                       value, durable_ack);
+  {
+    std::lock_guard<std::mutex> lk{durable_writer_mu_};
+    if (durable_writer_shutdown_) {
+      return rocksdb::Status::Aborted("durable writer is shutting down");
+    }
+    durable_writer_queue_.push(&request);
+    durable_writer_queue_depth_.fetch_add(1);
+  }
+  durable_writer_cv_.notify_one();
+
+  std::unique_lock<std::mutex> lk{request.mu};
+  request.cv.wait(lk, [&request] { return request.done; });
+  return request.status;
+}
+
+void RubbleKvServiceImpl::DurableWriterLoop() {
+  while (true) {
+    PendingWrite* request = nullptr;
+    {
+      std::unique_lock<std::mutex> lk{durable_writer_mu_};
+      durable_writer_cv_.wait(lk, [this] {
+        return durable_writer_shutdown_ || !durable_writer_queue_.empty();
+      });
+      if (durable_writer_shutdown_ && durable_writer_queue_.empty()) {
+        return;
+      }
+      request = durable_writer_queue_.front();
+      durable_writer_queue_.pop();
+      durable_writer_queue_depth_.fetch_sub(1);
+    }
+
+    durable_writer_active_seq_.store(request->seq);
+    durable_writer_start_ms_.store(RubbleNowMs());
+    rocksdb::Status status;
+    {
+      std::lock_guard<std::mutex> control_lk{secondary_rocksdb_control_mu_};
+      status = db_->Put(request->options, request->key, request->value);
+      uint64_t target_mem_id = status.get_target_mem_id();
+      if (status.ok() && request->durable_ack) {
+        rocksdb::Status wal_status = db_->FlushWAL(true);
+        if (!wal_status.ok()) {
+          status = wal_status;
+          if (target_mem_id != 0) {
+            status.set_target_mem_id(target_mem_id);
+          }
+        }
+      }
+    }
+    if (status.ok()) {
+      durable_writer_completed_seq_.store(request->seq,
+                                         std::memory_order_release);
+      durable_progress_cv_.notify_all();
+    }
+    durable_writer_start_ms_.store(0);
+    durable_writer_active_seq_.store(0);
+
+    {
+      std::lock_guard<std::mutex> lk{request->mu};
+      request->status = status;
+      request->done = true;
+    }
+    request->cv.notify_one();
+  }
+}
+
+void RubbleKvServiceImpl::WaitForLocalDurableSequence(
+    const rocksdb::VersionEdit& edit) {
+  if (!edit.HasLastSequence()) {
+    return;
+  }
+  uint64_t target_seq = edit.GetLastSequence();
+  if (target_seq == 0) {
+    return;
+  }
+  if (durable_writer_completed_seq_.load(std::memory_order_acquire) >=
+      target_seq) {
+    return;
+  }
+  std::unique_lock<std::mutex> lk{durable_progress_mu_};
+  uint64_t wait_start_ms = RubbleNowMs();
+  while (durable_writer_completed_seq_.load(std::memory_order_acquire) <
+         target_seq) {
+    bool done = durable_progress_cv_.wait_for(
+        lk, std::chrono::milliseconds(1000), [this, target_seq] {
+          return durable_writer_completed_seq_.load(std::memory_order_acquire) >=
+                 target_seq;
+        });
+    if (done) {
+      return;
+    }
+    if (RubbleDiagEnabled()) {
+      std::cerr << "[Rubble diag] waiting local durable sequence"
+                << " target_seq=" << target_seq
+                << " completed_seq="
+                << durable_writer_completed_seq_.load(std::memory_order_acquire)
+                << " active_seq=" << durable_writer_active_seq_.load()
+                << " queue_depth=" << durable_writer_queue_depth_.load()
+                << " elapsed_ms=" << (RubbleNowMs() - wait_start_ms)
+                << std::endl;
+    }
+  }
+}
 
 rocksdb::Status RubbleKvServiceImpl::PutWithWriteGuard(
     const rocksdb::WriteOptions& options, const std::string& key,
     const std::string& value) {
+  rocksdb::WriteOptions put_options = options;
+  // Durable experiments must not acknowledge before the local WAL is durable.
+  // The imported RubbleDB/RocksDB sync-write branch can self-lock after a
+  // memtable switch, so durable runs queue writes onto one writer thread, write
+  // with WAL enabled but sync=false, and force FlushWAL(true) before waking the
+  // service thread.
+  put_options.disableWAL = false;
+  bool durable_ack = RubbleWalSyncEnabled();
+  put_options.sync = false;
+  auto put_with_target_mem_fallback = [&]() {
+    uint64_t fallback_mem_id = default_cf_->mem()->GetID();
+    rocksdb::Status s = ExecuteQueuedPut(put_options, key, value, durable_ack);
+    uint64_t target_mem_id = s.get_target_mem_id();
+    if (s.ok() && target_mem_id == 0) {
+      target_mem_id = default_cf_->mem()->GetID();
+      if (target_mem_id == 0) {
+        target_mem_id = fallback_mem_id;
+      }
+      if (target_mem_id != 0) {
+        s.set_target_mem_id(target_mem_id);
+      }
+    }
+    return s;
+  };
+
   if (is_rubble_ && !is_head_) {
     uint64_t slow_ms = RubbleEnvU64("RUBBLE_SLOW_PUT_MS", 5000);
-    uint64_t wait_start_ms = RubbleNowMs();
-    bool wait_logged = false;
-    while (!secondary_write_mu_.try_lock()) {
-      if (RubbleDiagEnabled()) {
-        secondary_put_guard_wait_start_ms_.store(wait_start_ms);
-        secondary_put_guard_waiters_.store(1);
-        uint64_t elapsed_ms = RubbleNowMs() - wait_start_ms;
-        if (!wait_logged && elapsed_ms >= slow_ms) {
-          wait_logged = true;
-          std::cerr << "[Rubble diag] secondary write guard wait"
-                    << " elapsed_ms=" << elapsed_ms
-                    << " active_seq=" << secondary_put_active_seq_.load()
-                    << " active_elapsed_ms="
-                    << (secondary_put_start_ms_.load() == 0
-                            ? 0
-                            : RubbleNowMs() - secondary_put_start_ms_.load())
-                    << std::endl;
-        }
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    std::lock_guard<std::mutex> lk{secondary_write_mu_, std::adopt_lock};
-    secondary_put_guard_waiters_.store(0);
-    secondary_put_guard_wait_start_ms_.store(0);
-
     uint64_t seq = secondary_put_next_seq_.fetch_add(1) + 1;
     auto* mem = default_cf_->mem();
     secondary_put_active_seq_.store(seq);
@@ -901,7 +1026,7 @@ rocksdb::Status RubbleKvServiceImpl::PutWithWriteGuard(
     secondary_put_mem_target_.store(mem->num_target_op());
     uint64_t put_start_ms = RubbleNowMs();
     secondary_put_start_ms_.store(put_start_ms);
-    rocksdb::Status s = db_->Put(options, key, value);
+    rocksdb::Status s = put_with_target_mem_fallback();
     uint64_t elapsed_ms = RubbleNowMs() - put_start_ms;
     if (RubbleDiagEnabled() && elapsed_ms >= slow_ms) {
       std::cerr << "[Rubble diag] slow secondary put"
@@ -918,9 +1043,8 @@ rocksdb::Status RubbleKvServiceImpl::PutWithWriteGuard(
     secondary_put_active_seq_.store(0);
     return s;
   }
-  return db_->Put(options, key, value);
+  return put_with_target_mem_fallback();
 }
-
 
 void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarder, ReplyClient* reply_client) {
   rocksdb::Status s;
@@ -1200,7 +1324,17 @@ Status RubbleKvServiceImpl::Sync(ServerContext* context,
         std::set<uint64_t> tail_deleted_files;
         for (const auto& j : sync_json["DeletedSlots"]) {
           int slot = j.get<int>();
+          if (slot < 0) {
+            std::cerr << "[Sync] primary ignores invalid deleted slot "
+                      << slot << std::endl;
+            continue;
+          }
           uint64_t filenumber = db_options_->sst_bit_map->GetSlotFileNum(slot);
+          if (filenumber == 0) {
+            std::cerr << "[Sync] primary ignores unknown deleted slot "
+                      << slot << std::endl;
+            continue;
+          }
           
           // std::cout << "apply delete from dowmstream, delete file: " << filenumber << " slot: "
           //     << slot << std::endl; 
@@ -1343,61 +1477,7 @@ Status RubbleKvServiceImpl::Recover(ServerContext* context, const RecoverRequest
 // Update the secondary's states by applying the version edits
 // and ship sst to the downstream node if necessary
 std::string RubbleKvServiceImpl::ApplyVersionEdits(const std::string& args) {
-    // 1. assemble the version edit
-    const json j_args = json::parse(args);
-    bool is_flush = false;
-    bool is_trivial_move = false;
-    int batch_count = 0;
-    std::vector<uint64_t> mem_ids;
-
-    if (j_args.contains("IsFlush")) {
-      assert(j_args["IsFlush"].get<bool>());
-      batch_count = j_args["BatchCount"].get<int>();
-      if (j_args.contains("MemIds")) {
-        mem_ids = j_args["MemIds"].get<std::vector<uint64_t>>();
-      }
-      is_flush = true;
-    }
-
-    if (j_args.contains("IsTrivial")) {
-      is_trivial_move = true;
-    }
-
-    uint64_t version_edit_id = j_args["Id"].get<uint64_t>();
-    uint64_t log_and_apply_counter = version_set_->LogAndApplyCounter();
-    uint64_t expected = log_and_apply_counter + 1;
-    
-    uint64_t next_file_num = j_args["NextFileNum"].get<uint64_t>();
-    rocksdb::autovector<rocksdb::VersionEdit*> edit_list;
-    std::vector<rocksdb::VersionEdit> edits;
-    for (const auto& edit_string : j_args["EditList"].get<std::vector<std::string>>()) {
-      auto j_edit = json::parse(edit_string);
-      auto edit = ParseJsonStringToVersionEdit(j_edit);
-      // RUBBLE_LOG_INFO(logger_, "Got a new edit %s ", edit.DebugString().c_str());
-      if (is_flush) {
-        edit.SetBatchCount(batch_count);
-        edit.mem_ids = mem_ids;
-      } else if(is_trivial_move) {
-        edit.MarkTrivialMove();
-      }
-      edit.SetNextFile(next_file_num);
-      edits.push_back(edit);
-    }
-
-    // 2. cache out-of-ordered version edit
-    if (version_edit_id != expected || !IsReady(edits[0])) {
-      RUBBLE_LOG_INFO(logger_, "Version Edit arrives out of order, expecting %lu, cache %lu \n", expected, version_edit_id);
-      printf("Version Edit arrives out of order, expecting %lu, cache %lu \n", expected, version_edit_id);
-      assert(edits.size() == 1);
-      for (const auto& edit : edits) {
-        cached_edits_.insert({edit.GetEditNumber(), {edit, args}});
-      }
-    } else {
-      // 3. apply the version edit
-      ApplyOneVersionEdit(edits);
-      edits.clear();
-    }
-
+    BufferVersionEdits(args);
     return "ok";
 }
 
@@ -1482,6 +1562,7 @@ void RubbleKvServiceImpl::VersionEditsExecutor() {
       });
     }
     memtable_ready_lk.unlock();
+    WaitForLocalDurableSequence(edit);
     std::vector<rocksdb::VersionEdit> edits;
     edits.push_back(edit);
 
@@ -1490,6 +1571,7 @@ void RubbleKvServiceImpl::VersionEditsExecutor() {
     bool has_deleted_slots = false;
     std::string sync_reply;
     {
+      std::lock_guard<std::mutex> control_lk{secondary_rocksdb_control_mu_};
       rocksdb::InstrumentedMutexLock l(mu_);
       ApplyOneVersionEdit(edits);
       sync_reply = SetSyncReplyMessage(&has_deleted_slots);
@@ -1506,33 +1588,54 @@ void RubbleKvServiceImpl::VersionEditsExecutor() {
 
 
 void RubbleKvServiceImpl::ApplyBufferedVersionEdits() {
-  if (cached_edits_.size() != 0) {
-    rocksdb::InstrumentedMutexLock l(mu_);
-    if (cached_edits_.size() != 0) {
-      uint64_t log_and_apply_counter = version_set_->LogAndApplyCounter();
-      uint64_t expected = log_and_apply_counter + 1;
-      int count = cached_edits_.count(expected);
-      std::cout << "[ApplyBufferedVersionEdits] expected: " 
-                << expected << " count: " << count << std::endl;
-      while (count != 0) {
-        auto edit = cached_edits_.cbegin()->second.first;
-        if (!IsReady(edit)) {
-          break;
-        }
-        RUBBLE_LOG_INFO(logger_, "Got %d edits in cache, edit id : %lu \n", count, expected);
-        printf("Got %d edits in cache, edit id : %lu \n", count, expected);
-        std::vector<rocksdb::VersionEdit> edits;
-        for (int i = 0; i < count; i++) {
-          auto it = cached_edits_.cbegin();
-          assert(it->first == expected);
-          edits.push_back(it->second.first);
-          cached_edits_.erase(it);
-        }
-        ApplyOneVersionEdit(edits);
-        edits.clear();
-        expected++;
-        count = cached_edits_.count(expected);
+  while (true) {
+    uint64_t log_and_apply_counter = version_set_->LogAndApplyCounter();
+    uint64_t expected = log_and_apply_counter + 1;
+    int count = 0;
+    rocksdb::VersionEdit edit;
+    {
+      std::lock_guard<std::mutex> lk{*db_options_->version_edit_mu};
+      if (cached_edits_.empty()) {
+        return;
       }
+      count = cached_edits_.count(expected);
+      if (count == 0) {
+        return;
+      }
+      auto it = cached_edits_.find(expected);
+      assert(it != cached_edits_.end());
+      edit = it->second.first;
+    }
+
+    std::cout << "[ApplyBufferedVersionEdits] expected: " << expected
+              << " count: " << count << std::endl;
+    if (!IsReady(edit)) {
+      return;
+    }
+    WaitForLocalDurableSequence(edit);
+    RUBBLE_LOG_INFO(logger_, "Got %d edits in cache, edit id : %lu \n", count,
+                    expected);
+    printf("Got %d edits in cache, edit id : %lu \n", count, expected);
+
+    std::vector<rocksdb::VersionEdit> edits;
+    {
+      std::lock_guard<std::mutex> lk{*db_options_->version_edit_mu};
+      count = cached_edits_.count(expected);
+      for (int i = 0; i < count; i++) {
+        auto it = cached_edits_.find(expected);
+        assert(it != cached_edits_.end());
+        edits.push_back(it->second.first);
+        cached_edits_.erase(it);
+      }
+    }
+
+    if (edits.empty()) {
+      continue;
+    }
+    {
+      std::lock_guard<std::mutex> control_lk{secondary_rocksdb_control_mu_};
+      rocksdb::InstrumentedMutexLock l(mu_);
+      ApplyOneVersionEdit(edits);
     }
   }
 }
@@ -1961,9 +2064,14 @@ rocksdb::IOStatus RubbleKvServiceImpl::DeleteSstFiles(const rocksdb::VersionEdit
         int slot_num = db_options_->sst_bit_map->GetFileSlotNum(file_number);
         // std::cout << "receive a delete request from upstream, edit num: " << edit.GetEditNumber() << ", delete file: " << file_number << " slot: "
         //     << slot_num << std::endl;
-        std::set<uint64_t> deleted_files{file_number};
-        db_options_->sst_bit_map->FreeSlot(deleted_files, 0, false);
-        deleted_slots_.insert(slot_num);
+        if (slot_num >= 0) {
+            std::set<uint64_t> deleted_files{file_number};
+            db_options_->sst_bit_map->FreeSlot(deleted_files, 0, false);
+            deleted_slots_.insert(slot_num);
+        } else {
+            std::cerr << "[Rubble delete] skip slot free for unknown file "
+                      << file_number << std::endl;
+        }
         // db_options_->sst_bit_map->FreeSlot2(slot_num);
         // if (db_options_->sst_bit_map->CheckSlotFreed(slot_num)) {
         //   deleted_slots_.insert(slot_num);

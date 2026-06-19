@@ -29,6 +29,8 @@ RUBBLE_DIAG="${RUBBLE_DIAG:-0}"
 RUBBLE_STATUS_INTERVAL_MS="${RUBBLE_STATUS_INTERVAL_MS:-5000}"
 RUBBLE_SLOW_PUT_MS="${RUBBLE_SLOW_PUT_MS:-5000}"
 RUBBLE_WAL_SYNC="${RUBBLE_WAL_SYNC:-0}"
+RUBBLE_MUTEX_DEBUG="${RUBBLE_MUTEX_DEBUG:-0}"
+RUBBLE_PRESERVE_AFTER_LOAD="${RUBBLE_PRESERVE_AFTER_LOAD:-0}"
 RUBBLE_LATENCY_BREAKDOWN="${RUBBLE_LATENCY_BREAKDOWN:-0}"
 RUBBLE_BREAKDOWN_SAMPLE_START_OP="${RUBBLE_BREAKDOWN_SAMPLE_START_OP:-1}"
 RUBBLE_BREAKDOWN_SAMPLE_LIMIT="${RUBBLE_BREAKDOWN_SAMPLE_LIMIT:-0}"
@@ -57,7 +59,7 @@ echo "[rubbledb-eval] phase=${phase} workload=${workload} mode=${mode} rf=${rf} 
 echo "[rubbledb-eval] recordcount=${RUBBLE_YCSB_RECORD_COUNT:-workload_default} operationcount=${RUBBLE_YCSB_OPERATION_COUNT:-workload_default} reply_timeout_ms=${RUBBLE_REPLY_TIMEOUT_MS}"
 echo "[rubbledb-eval] recovery_enabled=${RUBBLE_RECOVERY_ENABLED:-false} client_ip=${RUBBLE_CLIENT_IP} node_ips=${RUBBLE_NODE_IPS}"
 echo "[rubbledb-eval] diag=${RUBBLE_DIAG} status_interval_ms=${RUBBLE_STATUS_INTERVAL_MS} slow_put_ms=${RUBBLE_SLOW_PUT_MS}"
-echo "[rubbledb-eval] wal_sync=${RUBBLE_WAL_SYNC} latency_breakdown=${RUBBLE_LATENCY_BREAKDOWN} breakdown_sample_start_op=${RUBBLE_BREAKDOWN_SAMPLE_START_OP} breakdown_sample_limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} time_sync_samples=${RUBBLE_TIME_SYNC_SAMPLES}"
+echo "[rubbledb-eval] wal_sync=${RUBBLE_WAL_SYNC} preserve_after_load=${RUBBLE_PRESERVE_AFTER_LOAD} latency_breakdown=${RUBBLE_LATENCY_BREAKDOWN} breakdown_sample_start_op=${RUBBLE_BREAKDOWN_SAMPLE_START_OP} breakdown_sample_limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} time_sync_samples=${RUBBLE_TIME_SYNC_SAMPLES}"
 
 replicator_port=50040
 shard_port=50050
@@ -83,7 +85,7 @@ rubble_server_ip()
 rubble_remote_env()
 {
     local local_ip=$1
-    printf 'env RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_LOCAL_IP=%q RUBBLE_REPLICATOR_ADDR=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q RUBBLE_DIAG=%q RUBBLE_STATUS_INTERVAL_MS=%q RUBBLE_SLOW_PUT_MS=%q RUBBLE_WAL_SYNC=%q RUBBLE_LATENCY_BREAKDOWN=%q RUBBLE_BREAKDOWN_DIR=%q RUBBLE_BREAKDOWN_SAMPLE_START_OP=%q RUBBLE_BREAKDOWN_SAMPLE_LIMIT=%q RUBBLE_PHASE=%q ' \
+    printf 'env RUBBLE_CLIENT_IP=%q RUBBLE_NODE_IPS=%q RUBBLE_RF=%q RUBBLE_LOCAL_IP=%q RUBBLE_REPLICATOR_ADDR=%q RUBBLE_TARGET_FILE_SIZE_BASE=%q RUBBLE_MAX_NUM_MEMS_IN_FLUSH=%q RUBBLE_SST_POOL_SIZE=%q RUBBLE_SST_SLOT_PADDING_BYTES=%q RUBBLE_DIAG=%q RUBBLE_STATUS_INTERVAL_MS=%q RUBBLE_SLOW_PUT_MS=%q RUBBLE_WAL_SYNC=%q RUBBLE_MUTEX_DEBUG=%q RUBBLE_LATENCY_BREAKDOWN=%q RUBBLE_BREAKDOWN_DIR=%q RUBBLE_BREAKDOWN_SAMPLE_START_OP=%q RUBBLE_BREAKDOWN_SAMPLE_LIMIT=%q RUBBLE_PHASE=%q ' \
         "$RUBBLE_CLIENT_IP" \
         "$RUBBLE_NODE_IPS" \
         "$RUBBLE_RF" \
@@ -97,6 +99,7 @@ rubble_remote_env()
         "$RUBBLE_STATUS_INTERVAL_MS" \
         "$RUBBLE_SLOW_PUT_MS" \
         "$RUBBLE_WAL_SYNC" \
+        "$RUBBLE_MUTEX_DEBUG" \
         "$RUBBLE_LATENCY_BREAKDOWN" \
         "$RUBBLE_BREAKDOWN_DIR" \
         "$RUBBLE_BREAKDOWN_SAMPLE_START_OP" \
@@ -119,6 +122,13 @@ ssh_without_retry()
     local ip=$1
     local cmd=$2
     ssh ${ssh_arg} ${USER}@${ip} "$cmd exit 0"
+}
+
+ssh_status()
+{
+    local ip=$1
+    local cmd=$2
+    ssh ${ssh_arg} ${USER}@${ip} "$cmd"
 }
 
 start_server_cpu_monitor()
@@ -226,6 +236,33 @@ launch_all_nodes()
             launch_node $ip $port ${next_ip} $i $j $primary_ip
         done
     done
+}
+
+verify_all_nodes_alive()
+{
+    local missing=0
+    for (( i=0; i<${shard_num}; i++ ))
+    do
+        local port=$(($shard_port + $i))
+        for (( j=0; j<${rf}; j++ ))
+        do
+            local ip="$(rubble_server_ip $(((i + j) % rf)))"
+            local pattern="./db_node ${port} "
+            if ! ssh_status "${ip}" "pgrep -af './db_node' | grep -F -- '${pattern}' >/dev/null"
+            then
+                echo "[rubbledb-eval] missing db_node ip=${ip} shard=${i} replica=${j} port=${port}" >&2
+                missing=1
+            fi
+        done
+    done
+
+    if [ "${missing}" -ne 0 ]
+    then
+        snapshot_db_nodes "launch-failed"
+        return 1
+    fi
+    snapshot_db_nodes "after-launch"
+    return 0
 }
 
 start_replicator()
@@ -436,6 +473,8 @@ mkdir -p "${RUBBLE_BREAKDOWN_DIR}"
 case "$phase" in
     load)
         launch_all_nodes
+        sleep 2
+        verify_all_nodes_alive || exit 6
         ;;
     run)
         echo "[rubbledb-eval] reusing live db_node processes from load phase"
@@ -471,9 +510,9 @@ if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ]; then
     pending_rc=$?
 fi
 
-# 6. Kill all processes, unless this successful load is paired with an
-# immediate read run that reuses the same live service.
-if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ] && [ "$pending_rc" -eq 0 ]; then
+# 6. Kill all processes, unless this successful load is explicitly paired with
+# an immediate read run that reuses the same live service.
+if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ] && [ "$pending_rc" -eq 0 ] && [ "$RUBBLE_PRESERVE_AFTER_LOAD" = "1" ]; then
     echo "[rubbledb-eval] preserving live db_node and replicator processes for paired run phase"
     kill_server_measurement_tools
     snapshot_db_nodes "load-after-measurement-cleanup"
@@ -483,7 +522,7 @@ fi
 
 # 关闭远端 monitor
 kill_server_cpu_monitor
-if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ] && [ "$pending_rc" -eq 0 ]; then
+if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ] && [ "$pending_rc" -eq 0 ] && [ "$RUBBLE_PRESERVE_AFTER_LOAD" = "1" ]; then
     snapshot_db_nodes "load-after-monitor-cleanup"
 fi
 

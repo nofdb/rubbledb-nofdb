@@ -11,6 +11,7 @@
 #include <map>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 #include <atomic>
 
 #include <grpcpp/grpcpp.h>
@@ -171,6 +172,34 @@ class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
                                       const std::string& key,
                                       const std::string& value);
 
+    struct PendingWrite {
+      PendingWrite(uint64_t seq_num, const rocksdb::WriteOptions& write_options,
+                   const std::string& write_key,
+                   const std::string& write_value, bool durable)
+          : seq(seq_num),
+            options(write_options),
+            key(write_key),
+            value(write_value),
+            durable_ack(durable) {}
+
+      uint64_t seq;
+      rocksdb::WriteOptions options;
+      std::string key;
+      std::string value;
+      bool durable_ack;
+      rocksdb::Status status;
+      std::mutex mu;
+      std::condition_variable cv;
+      bool done = false;
+    };
+
+    rocksdb::Status ExecuteQueuedPut(const rocksdb::WriteOptions& options,
+                                     const std::string& key,
+                                     const std::string& value,
+                                     bool durable_ack);
+    void DurableWriterLoop();
+    void WaitForLocalDurableSequence(const rocksdb::VersionEdit& edit);
+
     void PostProcessing(SingleOp* singleOp, Forwarder* forwarder, ReplyClient* reply_client);
 
     // actually handle the SyncRequest
@@ -287,15 +316,25 @@ class RubbleKvServiceImpl final : public  RubbleKvStoreService::Service {
     time_point<high_resolution_clock> batch_end_time_;
     std::thread status_thread_;
     std::map< std::thread::id, std::map< uint64_t, std::queue<SingleOp*> >* > buffers_;
-    std::mutex secondary_write_mu_;
     std::atomic<uint64_t> secondary_put_next_seq_{0};
     std::atomic<uint64_t> secondary_put_active_seq_{0};
     std::atomic<uint64_t> secondary_put_start_ms_{0};
     std::atomic<uint64_t> secondary_put_mem_id_{0};
     std::atomic<uint64_t> secondary_put_mem_ops_{0};
     std::atomic<uint64_t> secondary_put_mem_target_{0};
-    std::atomic<uint64_t> secondary_put_guard_wait_start_ms_{0};
-    std::atomic<uint64_t> secondary_put_guard_waiters_{0};
+    std::mutex durable_writer_mu_;
+    std::condition_variable durable_writer_cv_;
+    std::queue<PendingWrite*> durable_writer_queue_;
+    std::thread durable_writer_thread_;
+    bool durable_writer_shutdown_ = false;
+    std::atomic<uint64_t> durable_writer_next_seq_{0};
+    std::atomic<uint64_t> durable_writer_active_seq_{0};
+    std::atomic<uint64_t> durable_writer_start_ms_{0};
+    std::atomic<uint64_t> durable_writer_queue_depth_{0};
+    std::mutex secondary_rocksdb_control_mu_;
+    std::mutex durable_progress_mu_;
+    std::condition_variable durable_progress_cv_;
+    std::atomic<uint64_t> durable_writer_completed_seq_{0};
     std::mutex deleted_slots_mu_;
     std::unordered_set<int> deleted_slots_;
 };

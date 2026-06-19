@@ -544,19 +544,11 @@ public class Replicator {
 
         @Override
         public void onCompleted() {
-          StreamObserver<OpReply> observer = null;
-          if (shardIdx >= 0 && clientIdx >= 0 && isWriteInt >= 0) {
-            synchronized (observerMap) {
-              observer = observerMap[shardIdx][clientIdx][isWriteInt];
-              observerMap[shardIdx][clientIdx][isWriteInt] = null;
-            }
-          }
-          if (observer != null) {
-            observer.onCompleted();
-          } else {
-            LOGGER.warn("RubbleDB reply stream completed without an active observer: shard={} client={} write={}",
-                shardIdx, clientIdx, isWrite);
-          }
+          // This stream is opened by the tail db_node only to carry replies back
+          // to the replicator. The tail may close and reopen it after a transient
+          // write failure. Do not complete the YCSB client's doOp response stream
+          // here; that stream is owned by doOp() and is closed only when the
+          // client request stream itself completes.
           responseObserver.onCompleted();
           System.out.println(logString("sendReply.onCompleted"));
         }
@@ -577,6 +569,7 @@ public class Replicator {
         private StreamObserver<OpReply> tailReplyObserver = null;
         private ClientCallStreamObserver<Op> headCallObserver = null;
         private ClientCallStreamObserver<Op> tailCallObserver = null;
+        private boolean downstreamClosed = false;
 
         private String logString(String prefix) {
           Timestamp timestamp = new Timestamp(System.currentTimeMillis());
@@ -614,6 +607,28 @@ public class Replicator {
             headReplyObserver = observer;
           } else {
             tailReplyObserver = observer;
+          }
+        }
+
+        private void closeDownstreamStreams(String reason) {
+          if (downstreamClosed) {
+            return;
+          }
+          downstreamClosed = true;
+          if (shardIdx >= 0 && clientIdx >= 0 && isWriteInt >= 0) {
+            synchronized (observerMap) {
+              if (observerMap[shardIdx][clientIdx][isWriteInt] == responseObserver) {
+                observerMap[shardIdx][clientIdx][isWriteInt] = null;
+              }
+            }
+          }
+          if (tailObserver != null) {
+            tailObserver.onCompleted();
+            System.out.println(logString("tailObserver.onCompleted " + reason));
+          }
+          if (headObserver != null) {
+            headObserver.onCompleted();
+            System.out.println(logString("headObserver.onCompleted " + reason));
           }
         }
 
@@ -713,18 +728,12 @@ public class Replicator {
         public void onError(Throwable t) {
           System.out.println(logString("doOp.onError"));
           LOGGER.error("Encountered error in doOp", t);
+          closeDownstreamStreams("after doOp.onError");
         }
 
         @Override
         public void onCompleted() {
-          if (tailObserver != null) {
-            tailObserver.onCompleted();
-            System.out.println(logString("tailObserver.onCompleted"));
-          }
-          if (headObserver != null) {
-            headObserver.onCompleted();
-            System.out.println(logString("headObserver.onCompleted"));
-          }
+          closeDownstreamStreams("after doOp.onCompleted");
         }
       };
     }

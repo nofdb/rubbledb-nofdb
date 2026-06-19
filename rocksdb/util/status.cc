@@ -59,7 +59,11 @@ static const char* msgs[static_cast<int>(Status::kMaxSubCode)] = {
 
 Status::Status(Code _code, SubCode _subcode, const Slice& msg,
                const Slice& msg2)
-    : code_(_code), subcode_(_subcode), sev_(kNoError) {
+    : code_(_code),
+      subcode_(_subcode),
+      sev_(kNoError),
+      state_(nullptr),
+      target_mem_id_(0) {
   assert(code_ != kOk);
   assert(subcode_ != kMaxSubCode);
   const size_t len1 = msg.size();
@@ -150,7 +154,7 @@ void Status::set_target_mem_id(uint64_t id) {
   target_mem_id_ = id;
 }
 
-uint64_t Status::get_target_mem_id() {
+uint64_t Status::get_target_mem_id() const {
   return target_mem_id_;
 }
 

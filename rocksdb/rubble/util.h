@@ -293,6 +293,8 @@ rocksdb::DB* GetDBInstance(const string& db_path, const string& sst_dir,
    if(db_options.is_rubble) {
       //ignore this flag for now, always set to true.
       db_options.disallow_flush_on_secondary = true;
+      db_options.allow_concurrent_memtable_write = NoFDBRubbleEnvBool(
+            "RUBBLE_ALLOW_CONCURRENT_MEMTABLE_WRITE", false);
 
       db_options.max_num_mems_in_flush = 1;
       db_options.sst_pad_len = NoFDBRubbleEnvInt(
