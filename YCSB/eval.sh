@@ -32,6 +32,7 @@ RUBBLE_WAL_SYNC="${RUBBLE_WAL_SYNC:-0}"
 RUBBLE_MUTEX_DEBUG="${RUBBLE_MUTEX_DEBUG:-0}"
 RUBBLE_PRESERVE_AFTER_LOAD="${RUBBLE_PRESERVE_AFTER_LOAD:-0}"
 RUBBLE_LATENCY_BREAKDOWN="${RUBBLE_LATENCY_BREAKDOWN:-0}"
+RUBBLE_CPU_ACCOUNTING="${RUBBLE_CPU_ACCOUNTING:-0}"
 RUBBLE_BREAKDOWN_SAMPLE_START_OP="${RUBBLE_BREAKDOWN_SAMPLE_START_OP:-1}"
 RUBBLE_BREAKDOWN_SAMPLE_LIMIT="${RUBBLE_BREAKDOWN_SAMPLE_LIMIT:-0}"
 RUBBLE_TIME_SYNC_SAMPLES="${RUBBLE_TIME_SYNC_SAMPLES:-9}"
@@ -71,6 +72,9 @@ scp_arg="${RUBBLE_SCP_OPTS:-${RUBBLE_SSH_OPTS:--o ConnectTimeout=10 -o UserKnown
 # 添加 outputs 目录
 output_dir="/users/${username}/outputs"
 RUBBLE_BREAKDOWN_DIR="${RUBBLE_BREAKDOWN_DIR:-${output_dir}/breakdown}"
+RUBBLE_CPU_ACCOUNTING_SCRIPT="${RUBBLE_CPU_ACCOUNTING_SCRIPT:-${rubble_dir}/process_cpu_accounting.sh}"
+RUBBLE_CPU_ACCOUNTING_DIR="${RUBBLE_CPU_ACCOUNTING_DIR:-${output_dir}/cpu_accounting-${suffix}}"
+echo "[rubbledb-eval] cpu_accounting=${RUBBLE_CPU_ACCOUNTING} cpu_accounting_dir=${RUBBLE_CPU_ACCOUNTING_DIR}"
 
 # monitor 相关
 cpu_monitor_pid="${rubble_dir}/cpu_monitor.pid"
@@ -148,6 +152,76 @@ kill_server_cpu_monitor()
         local ip=$(rubble_server_ip "$i")
         echo "Killing monitor for ${ip}"
         ssh_with_retry ${ip} "cd ${rubble_dir}; bash server_kill_monitor.sh ${cpu_monitor_pid};"
+    done
+}
+
+rubble_cpu_accounting_enabled()
+{
+    case "${RUBBLE_CPU_ACCOUNTING}" in
+        1|true|TRUE|True|yes|YES|Yes|on|ON|On)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+rubble_cpu_accounting_snapshot()
+{
+    local point=$1
+    rubble_cpu_accounting_enabled || return 0
+
+    for (( i=0; i<${rf}; i++ ))
+    do
+        local ip=$(rubble_server_ip "$i")
+        ssh_with_retry ${ip} "
+set -euo pipefail
+script=${RUBBLE_CPU_ACCOUNTING_SCRIPT}
+out_dir=${RUBBLE_CPU_ACCOUNTING_DIR}
+phase=${phase}
+suffix=${suffix}
+point=${point}
+system=rubbledb
+stage=rubbledb_baseline
+server_index=${i}
+process_label=rubbledb_db_node
+mkdir -p \"\${out_dir}\"
+[[ -f \"\${script}\" ]] || { echo \"missing RubbleDB CPU accounting script: \${script}\" >&2; exit 71; }
+pids=\"\$(pgrep -x db_node || true)\"
+[[ -n \"\${pids}\" ]] || { echo \"no RubbleDB db_node PID found on server_index=\${server_index}\" >&2; exit 72; }
+host=\"\$(hostname -f 2>/dev/null || hostname)\"
+for pid in \${pids}; do
+    bash \"\${script}\" snapshot \"\${pid}\" \"\${out_dir}/\${phase}_server_\${server_index}_pid_\${pid}_cpu_\${point}.tsv\" \
+        \"\${system}\" \"\${stage}\" \"\${suffix}\" \"\${phase}\" \"\${host}\" \"\${server_index}\" \"\${process_label}\"
+done
+"
+    done
+}
+
+rubble_cpu_accounting_diff()
+{
+    rubble_cpu_accounting_enabled || return 0
+
+    for (( i=0; i<${rf}; i++ ))
+    do
+        local ip=$(rubble_server_ip "$i")
+        ssh_with_retry ${ip} "
+set -euo pipefail
+script=${RUBBLE_CPU_ACCOUNTING_SCRIPT}
+out_dir=${RUBBLE_CPU_ACCOUNTING_DIR}
+phase=${phase}
+server_index=${i}
+shopt -s nullglob
+starts=(\"\${out_dir}/\${phase}_server_\${server_index}_pid_\"*_cpu_start.tsv)
+[[ \${#starts[@]} -gt 0 ]] || { echo \"missing RubbleDB CPU accounting start files in \${out_dir}\" >&2; exit 73; }
+for start_file in \"\${starts[@]}\"; do
+    end_file=\"\${start_file%_start.tsv}_end.tsv\"
+    out_file=\"\${start_file%_start.tsv}_accounting.tsv\"
+    [[ -s \"\${end_file}\" ]] || { echo \"missing RubbleDB CPU accounting end file: \${end_file}\" >&2; exit 74; }
+    bash \"\${script}\" diff \"\${start_file}\" \"\${end_file}\" \"\${out_file}\"
+done
+"
     done
 }
 
@@ -501,6 +575,7 @@ record_stats
 start_server_cpu_monitor
 
 # 5. run YCSB
+rubble_cpu_accounting_snapshot start
 bash $phase.sh $workload localhost:$replicator_port $shard_num $sleep_ms $rate $client_num >> ycsb.out 2>&1
 ycsb_rc=$?
 
@@ -508,6 +583,12 @@ pending_rc=0
 if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ]; then
     wait_pending_jobs
     pending_rc=$?
+fi
+
+accounting_rc=0
+rubble_cpu_accounting_snapshot end || accounting_rc=$?
+if [ "$accounting_rc" -eq 0 ]; then
+    rubble_cpu_accounting_diff || accounting_rc=$?
 fi
 
 # 6. Kill all processes, unless this successful load is explicitly paired with
@@ -545,4 +626,7 @@ if [ "$ycsb_rc" -ne 0 ]; then
 fi
 if [ "$pending_rc" -ne 0 ]; then
     exit "$pending_rc"
+fi
+if [ "$accounting_rc" -ne 0 ]; then
+    exit "$accounting_rc"
 fi
