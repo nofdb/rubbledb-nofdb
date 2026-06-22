@@ -74,7 +74,24 @@ output_dir="/users/${username}/outputs"
 RUBBLE_BREAKDOWN_DIR="${RUBBLE_BREAKDOWN_DIR:-${output_dir}/breakdown}"
 RUBBLE_CPU_ACCOUNTING_SCRIPT="${RUBBLE_CPU_ACCOUNTING_SCRIPT:-${rubble_dir}/process_cpu_accounting.sh}"
 RUBBLE_CPU_ACCOUNTING_DIR="${RUBBLE_CPU_ACCOUNTING_DIR:-${output_dir}/cpu_accounting-${suffix}}"
+RUBBLE_NODE_CPU_ACCOUNTING="${RUBBLE_NODE_CPU_ACCOUNTING:-${RUBBLE_CPU_ACCOUNTING}}"
+RUBBLE_NODE_CPU_ACCOUNTING_SCRIPT="${RUBBLE_NODE_CPU_ACCOUNTING_SCRIPT:-${rubble_dir}/node_cpu_accounting.sh}"
+RUBBLE_NODE_CPU_ACCOUNTING_DIR="${RUBBLE_NODE_CPU_ACCOUNTING_DIR:-${output_dir}/node_cpu_accounting-${suffix}}"
+RUBBLE_LEGACY_CPU_MONITOR="${RUBBLE_LEGACY_CPU_MONITOR:-auto}"
+RUBBLE_LEGACY_SERVER_STATS="${RUBBLE_LEGACY_SERVER_STATS:-auto}"
+case "${RUBBLE_NODE_CPU_ACCOUNTING}" in
+    1|true|TRUE|True|yes|YES|Yes|on|ON|On)
+        [ "${RUBBLE_LEGACY_CPU_MONITOR}" = "auto" ] && RUBBLE_LEGACY_CPU_MONITOR=0
+        [ "${RUBBLE_LEGACY_SERVER_STATS}" = "auto" ] && RUBBLE_LEGACY_SERVER_STATS=0
+        ;;
+    *)
+        [ "${RUBBLE_LEGACY_CPU_MONITOR}" = "auto" ] && RUBBLE_LEGACY_CPU_MONITOR=1
+        [ "${RUBBLE_LEGACY_SERVER_STATS}" = "auto" ] && RUBBLE_LEGACY_SERVER_STATS=1
+        ;;
+esac
 echo "[rubbledb-eval] cpu_accounting=${RUBBLE_CPU_ACCOUNTING} cpu_accounting_dir=${RUBBLE_CPU_ACCOUNTING_DIR}"
+echo "[rubbledb-eval] node_cpu_accounting=${RUBBLE_NODE_CPU_ACCOUNTING} node_cpu_accounting_dir=${RUBBLE_NODE_CPU_ACCOUNTING_DIR}"
+echo "[rubbledb-eval] legacy_cpu_monitor=${RUBBLE_LEGACY_CPU_MONITOR} legacy_server_stats=${RUBBLE_LEGACY_SERVER_STATS}"
 
 # monitor 相关
 cpu_monitor_pid="${rubble_dir}/cpu_monitor.pid"
@@ -137,6 +154,8 @@ ssh_status()
 
 start_server_cpu_monitor()
 {
+    rubble_legacy_cpu_monitor_enabled || return 0
+
     for (( i=0; i<${rf}; i++ ))
     do
         local ip=$(rubble_server_ip "$i")
@@ -147,6 +166,8 @@ start_server_cpu_monitor()
 
 kill_server_cpu_monitor()
 {
+    rubble_legacy_cpu_monitor_enabled || return 0
+
     for (( i=0; i<${rf}; i++ ))
     do
         local ip=$(rubble_server_ip "$i")
@@ -158,6 +179,30 @@ kill_server_cpu_monitor()
 rubble_cpu_accounting_enabled()
 {
     case "${RUBBLE_CPU_ACCOUNTING}" in
+        1|true|TRUE|True|yes|YES|Yes|on|ON|On)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+rubble_legacy_cpu_monitor_enabled()
+{
+    case "${RUBBLE_LEGACY_CPU_MONITOR}" in
+        1|true|TRUE|True|yes|YES|Yes|on|ON|On)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+rubble_legacy_server_stats_enabled()
+{
+    case "${RUBBLE_LEGACY_SERVER_STATS}" in
         1|true|TRUE|True|yes|YES|Yes|on|ON|On)
             return 0
             ;;
@@ -221,6 +266,68 @@ for start_file in \"\${starts[@]}\"; do
     [[ -s \"\${end_file}\" ]] || { echo \"missing RubbleDB CPU accounting end file: \${end_file}\" >&2; exit 74; }
     bash \"\${script}\" diff \"\${start_file}\" \"\${end_file}\" \"\${out_file}\"
 done
+"
+    done
+}
+
+rubble_node_cpu_accounting_enabled()
+{
+    case "${RUBBLE_NODE_CPU_ACCOUNTING}" in
+        1|true|TRUE|True|yes|YES|Yes|on|ON|On)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+rubble_node_cpu_accounting_snapshot()
+{
+    local point=$1
+    rubble_node_cpu_accounting_enabled || return 0
+
+    for (( i=0; i<${rf}; i++ ))
+    do
+        local ip=$(rubble_server_ip "$i")
+        ssh_with_retry ${ip} "
+set -euo pipefail
+script=${RUBBLE_NODE_CPU_ACCOUNTING_SCRIPT}
+out_dir=${RUBBLE_NODE_CPU_ACCOUNTING_DIR}
+phase=${phase}
+suffix=${suffix}
+point=${point}
+system=rubbledb
+stage=rubbledb_baseline
+server_index=${i}
+mkdir -p \"\${out_dir}\"
+[[ -f \"\${script}\" ]] || { echo \"missing RubbleDB node CPU accounting script: \${script}\" >&2; exit 75; }
+host=\"\$(hostname -f 2>/dev/null || hostname)\"
+bash \"\${script}\" snapshot \"\${out_dir}/\${phase}_server_\${server_index}_node_cpu_\${point}.tsv\" \
+    \"\${system}\" \"\${stage}\" \"\${suffix}\" \"\${phase}\" \"\${host}\" \"\${server_index}\" server \"\${point}\"
+"
+    done
+}
+
+rubble_node_cpu_accounting_diff()
+{
+    rubble_node_cpu_accounting_enabled || return 0
+
+    for (( i=0; i<${rf}; i++ ))
+    do
+        local ip=$(rubble_server_ip "$i")
+        ssh_with_retry ${ip} "
+set -euo pipefail
+script=${RUBBLE_NODE_CPU_ACCOUNTING_SCRIPT}
+out_dir=${RUBBLE_NODE_CPU_ACCOUNTING_DIR}
+phase=${phase}
+server_index=${i}
+start_file=\"\${out_dir}/\${phase}_server_\${server_index}_node_cpu_start.tsv\"
+end_file=\"\${out_dir}/\${phase}_server_\${server_index}_node_cpu_end.tsv\"
+out_file=\"\${out_dir}/\${phase}_server_\${server_index}_node_cpu.tsv\"
+[[ -s \"\${start_file}\" ]] || { echo \"missing RubbleDB node CPU start file: \${start_file}\" >&2; exit 76; }
+[[ -s \"\${end_file}\" ]] || { echo \"missing RubbleDB node CPU end file: \${end_file}\" >&2; exit 77; }
+bash \"\${script}\" diff \"\${start_file}\" \"\${end_file}\" \"\${out_file}\"
 "
     done
 }
@@ -365,6 +472,8 @@ start_replicator()
 
 record_stats()
 {
+    rubble_legacy_server_stats_enabled || return 0
+
     for (( i=0; i<${rf}; i++ ))
     do
         local ip=$(rubble_server_ip "$i")
@@ -575,9 +684,30 @@ record_stats
 start_server_cpu_monitor
 
 # 5. run YCSB
-rubble_cpu_accounting_snapshot start
-bash $phase.sh $workload localhost:$replicator_port $shard_num $sleep_ms $rate $client_num >> ycsb.out 2>&1
-ycsb_rc=$?
+accounting_rc=0
+node_accounting_rc=0
+cpu_accounting_started=0
+node_cpu_accounting_started=0
+if rubble_cpu_accounting_snapshot start; then
+    cpu_accounting_started=1
+else
+    accounting_rc=$?
+fi
+if [ "$accounting_rc" -eq 0 ]; then
+    if rubble_node_cpu_accounting_snapshot start; then
+        node_cpu_accounting_started=1
+    else
+        node_accounting_rc=$?
+    fi
+fi
+if [ "$accounting_rc" -eq 0 ] && [ "$node_accounting_rc" -eq 0 ]; then
+    bash $phase.sh $workload localhost:$replicator_port $shard_num $sleep_ms $rate $client_num >> ycsb.out 2>&1
+    ycsb_rc=$?
+elif [ "$accounting_rc" -ne 0 ]; then
+    ycsb_rc=$accounting_rc
+else
+    ycsb_rc=$node_accounting_rc
+fi
 
 pending_rc=0
 if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ]; then
@@ -585,9 +715,16 @@ if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ]; then
     pending_rc=$?
 fi
 
-accounting_rc=0
-rubble_cpu_accounting_snapshot end || accounting_rc=$?
-if [ "$accounting_rc" -eq 0 ]; then
+if [ "$node_cpu_accounting_started" -eq 1 ] && [ "$node_accounting_rc" -eq 0 ]; then
+    rubble_node_cpu_accounting_snapshot end || node_accounting_rc=$?
+fi
+if [ "$node_cpu_accounting_started" -eq 1 ] && [ "$node_accounting_rc" -eq 0 ]; then
+    rubble_node_cpu_accounting_diff || node_accounting_rc=$?
+fi
+if [ "$cpu_accounting_started" -eq 1 ]; then
+    rubble_cpu_accounting_snapshot end || accounting_rc=$?
+fi
+if [ "$cpu_accounting_started" -eq 1 ] && [ "$accounting_rc" -eq 0 ]; then
     rubble_cpu_accounting_diff || accounting_rc=$?
 fi
 
@@ -629,4 +766,7 @@ if [ "$pending_rc" -ne 0 ]; then
 fi
 if [ "$accounting_rc" -ne 0 ]; then
     exit "$accounting_rc"
+fi
+if [ "$node_accounting_rc" -ne 0 ]; then
+    exit "$node_accounting_rc"
 fi
