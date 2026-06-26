@@ -41,6 +41,7 @@ case "${RUBBLE_READ_FILL_CACHE}" in
 esac
 RUBBLE_MUTEX_DEBUG="${RUBBLE_MUTEX_DEBUG:-0}"
 RUBBLE_PRESERVE_AFTER_LOAD="${RUBBLE_PRESERVE_AFTER_LOAD:-0}"
+RUBBLE_PRESERVE_AFTER_RUN="${RUBBLE_PRESERVE_AFTER_RUN:-0}"
 RUBBLE_LATENCY_BREAKDOWN="${RUBBLE_LATENCY_BREAKDOWN:-0}"
 RUBBLE_CPU_ACCOUNTING="${RUBBLE_CPU_ACCOUNTING:-0}"
 RUBBLE_BREAKDOWN_SAMPLE_START_OP="${RUBBLE_BREAKDOWN_SAMPLE_START_OP:-1}"
@@ -70,7 +71,7 @@ echo "[rubbledb-eval] phase=${phase} workload=${workload} mode=${mode} rf=${rf} 
 echo "[rubbledb-eval] recordcount=${RUBBLE_YCSB_RECORD_COUNT:-workload_default} operationcount=${RUBBLE_YCSB_OPERATION_COUNT:-workload_default} reply_timeout_ms=${RUBBLE_REPLY_TIMEOUT_MS}"
 echo "[rubbledb-eval] recovery_enabled=${RUBBLE_RECOVERY_ENABLED:-false} client_ip=${RUBBLE_CLIENT_IP} node_ips=${RUBBLE_NODE_IPS}"
 echo "[rubbledb-eval] diag=${RUBBLE_DIAG} status_interval_ms=${RUBBLE_STATUS_INTERVAL_MS} slow_put_ms=${RUBBLE_SLOW_PUT_MS}"
-echo "[rubbledb-eval] wal_sync=${RUBBLE_WAL_SYNC} read_fill_cache=${RUBBLE_READ_FILL_CACHE} preserve_after_load=${RUBBLE_PRESERVE_AFTER_LOAD} latency_breakdown=${RUBBLE_LATENCY_BREAKDOWN} breakdown_sample_start_op=${RUBBLE_BREAKDOWN_SAMPLE_START_OP} breakdown_sample_limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} time_sync_samples=${RUBBLE_TIME_SYNC_SAMPLES}"
+echo "[rubbledb-eval] wal_sync=${RUBBLE_WAL_SYNC} read_fill_cache=${RUBBLE_READ_FILL_CACHE} preserve_after_load=${RUBBLE_PRESERVE_AFTER_LOAD} preserve_after_run=${RUBBLE_PRESERVE_AFTER_RUN} latency_breakdown=${RUBBLE_LATENCY_BREAKDOWN} breakdown_sample_start_op=${RUBBLE_BREAKDOWN_SAMPLE_START_OP} breakdown_sample_limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} time_sync_samples=${RUBBLE_TIME_SYNC_SAMPLES}"
 
 replicator_port=50040
 shard_port=50050
@@ -464,11 +465,11 @@ start_replicator()
             echo "[rubbledb-eval] reusing live replicator process from load phase"
             return 0
         fi
-        echo "[rubbledb-eval] missing live replicator for run phase" >&2
-        exit 5
+        echo "[rubbledb-eval] starting fresh replicator for run phase"
+    else
+        sudo killall java > /dev/null 2>&1 || true
     fi
 
-    sudo killall java > /dev/null 2>&1 || true
     replicator_args=$(assemble_args)
     nohup ./bin/ycsb.sh replicator rocksdb -s -P workloads/workload${workload} \
         -p port=$replicator_port $replicator_args -p replica=$rf \
@@ -739,12 +740,17 @@ if [ "$cpu_accounting_started" -eq 1 ] && [ "$accounting_rc" -eq 0 ]; then
     rubble_cpu_accounting_diff || accounting_rc=$?
 fi
 
-# 6. Kill all processes, unless this successful load is explicitly paired with
-# an immediate read run that reuses the same live service.
+# 6. Kill all processes, unless this successful load/run is explicitly paired
+# with the next YCSB phase that reuses the same live service.
 if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ] && [ "$pending_rc" -eq 0 ] && [ "$RUBBLE_PRESERVE_AFTER_LOAD" = "1" ]; then
     echo "[rubbledb-eval] preserving live db_node and replicator processes for paired run phase"
     kill_server_measurement_tools
     snapshot_db_nodes "load-after-measurement-cleanup"
+elif [ "$phase" = run ] && [ "$ycsb_rc" -eq 0 ] && [ "$RUBBLE_PRESERVE_AFTER_RUN" = "1" ]; then
+    echo "[rubbledb-eval] preserving live db_node processes for next run phase"
+    sudo killall java > /dev/null 2>&1 || true
+    kill_server_measurement_tools
+    snapshot_db_nodes "run-after-measurement-cleanup"
 else
     massacre
 fi
@@ -753,6 +759,8 @@ fi
 kill_server_cpu_monitor
 if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ] && [ "$pending_rc" -eq 0 ] && [ "$RUBBLE_PRESERVE_AFTER_LOAD" = "1" ]; then
     snapshot_db_nodes "load-after-monitor-cleanup"
+elif [ "$phase" = run ] && [ "$ycsb_rc" -eq 0 ] && [ "$RUBBLE_PRESERVE_AFTER_RUN" = "1" ]; then
+    snapshot_db_nodes "run-after-monitor-cleanup"
 fi
 
 # 7. save results and plot figures
