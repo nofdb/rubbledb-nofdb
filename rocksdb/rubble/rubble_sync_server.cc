@@ -76,6 +76,10 @@ bool RubbleWalSyncEnabled() {
   return RubbleEnvEnabled("RUBBLE_WAL_SYNC");
 }
 
+rocksdb::ReadOptions RubbleNoCacheReadOptions() {
+  return rocksdb::ReadOptions(/*verify_checksums*/true, /*fill_cache*/false);
+}
+
 std::string RubbleEnvString(const char* name, const char* fallback) {
   const char* value = std::getenv(name);
   if (value == nullptr || value[0] == '\0') {
@@ -1057,7 +1061,7 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
   wo.sync = RubbleWalSyncEnabled();
   int iterations = 0;
   int record_cnt;
-  rocksdb::ReadOptions ro = rocksdb::ReadOptions(/*verify_checksums*/true, /*fill_cache*/true);
+  rocksdb::ReadOptions ro = RubbleNoCacheReadOptions();
   rocksdb::Iterator* it;
 
   switch (singleOp->type()) {
@@ -1156,7 +1160,7 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
     case rubble::UPDATE:
     {
       uint64_t get_start_ns = RubbleNowNs();
-      s = db_->Get(rocksdb::ReadOptions(/*verify_checksums*/true, /*fill_cache*/true), singleOp->key(), &value);
+      s = db_->Get(RubbleNoCacheReadOptions(), singleOp->key(), &value);
       uint64_t get_end_ns = RubbleNowNs();
       RubbleBreakdownLog("db_node", RubbleNodeRole(is_head_, is_tail_),
                          "server_update_get", (Op*)singleOp->op_ptr(), singleOp,

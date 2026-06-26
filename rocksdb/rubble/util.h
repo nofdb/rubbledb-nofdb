@@ -12,6 +12,7 @@
 #include <vector>
 #include "rocksdb/db.h"
 #include "rocksdb/options.h"
+#include "rocksdb/table.h"
 #include "rocksdb/utilities/options_util.h"
 #include "rubble_sync_server.h"
 
@@ -51,6 +52,37 @@ inline bool NoFDBRubbleEnvBool(const char* name, bool default_value) {
           std::strcmp(value, "YES") == 0 ||
           std::strcmp(value, "on") == 0 ||
           std::strcmp(value, "ON") == 0;
+}
+
+inline void NoFDBRubbleApplyNoCachePolicy(
+      rocksdb::DBOptions* db_options,
+      rocksdb::ColumnFamilyOptions* cf_options) {
+   db_options->allow_mmap_reads = false;
+   db_options->allow_mmap_writes = false;
+   db_options->use_direct_reads = true;
+   db_options->use_direct_io_for_flush_and_compaction = true;
+   db_options->row_cache.reset();
+
+   rocksdb::BlockBasedTableOptions table_options;
+   if (cf_options->table_factory != nullptr) {
+      const auto* loaded_options =
+            cf_options->table_factory->GetOptions<rocksdb::BlockBasedTableOptions>();
+      if (loaded_options != nullptr) {
+         table_options = *loaded_options;
+      }
+   }
+
+   table_options.no_block_cache = true;
+   table_options.block_cache.reset();
+   table_options.block_cache_compressed.reset();
+   table_options.persistent_cache.reset();
+   table_options.cache_index_and_filter_blocks = false;
+   table_options.cache_index_and_filter_blocks_with_high_priority = false;
+   table_options.pin_l0_filter_and_index_blocks_in_cache = false;
+   table_options.pin_top_level_index_and_filter = false;
+   table_options.filter_policy.reset();
+   cf_options->table_factory.reset(
+         rocksdb::NewBlockBasedTableFactory(table_options));
 }
 
 const char* ParseCmdPara( char* argv,const char* para) {
@@ -231,6 +263,7 @@ rocksdb::DB* GetDBInstance(const string& db_path, const string& sst_dir,
 	         "RUBBLE_WRITE_BUFFER_SIZE", target_file_size_base);
 
 	   db_options.env = rocksdb::Env::Default();
+	   NoFDBRubbleApplyNoCachePolicy(&db_options, &cf_options);
    db_options.rf = rf;
    db_options.rid = rid;
 

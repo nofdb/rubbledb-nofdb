@@ -104,7 +104,8 @@ void CallData::HandleOp(){
       case rubble::GET:
         for(const auto& request: request_.ops()) {
           reply = reply_.add_replies();
-          s_ = db_->Get(rocksdb::ReadOptions(), request.key(), &value);
+          s_ = db_->Get(rocksdb::ReadOptions(/*verify_checksums*/true, /*fill_cache*/false),
+                        request.key(), &value);
           reply->set_key(request.key());
           reply->set_type(rubble::GET);
           reply->set_status(s_.ToString());
@@ -154,7 +155,8 @@ void CallData::HandleOp(){
         // std::cout << "in UPDATE " << request_.ops(0).key() << "\n"; 
         for(const auto& request: request_.ops()) {
           reply = reply_.add_replies();
-          s_ = db_->Get(rocksdb::ReadOptions(), request.key(), &value);
+          s_ = db_->Get(rocksdb::ReadOptions(/*verify_checksums*/true, /*fill_cache*/false),
+                        request.key(), &value);
           s_ = db_->Put(rocksdb::WriteOptions(), request.key(), request.value());
           reply->set_key(request.key());
           reply->set_type(rubble::UPDATE);
@@ -715,4 +717,3 @@ void RunAsyncServer(rocksdb::DB* db, const std::string& server_addr){
   ServerImpl server_impl(server_addr, db, &service);
   server_impl.Run(g_thread_num, g_pool, g_cq_num);
 }
-
