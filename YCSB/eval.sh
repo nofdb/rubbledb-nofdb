@@ -25,6 +25,7 @@ RUBBLE_SST_POOL_SIZE="${RUBBLE_SST_POOL_SIZE:-4000}"
 RUBBLE_SST_SLOT_PADDING_BYTES="${RUBBLE_SST_SLOT_PADDING_BYTES:-5242880}"
 RUBBLE_SKIP_LEGACY_POSTPROCESS="${RUBBLE_SKIP_LEGACY_POSTPROCESS:-0}"
 RUBBLE_REPLY_TIMEOUT_MS="${RUBBLE_REPLY_TIMEOUT_MS:-120000}"
+RUBBLE_WORKLOAD_DIR="${RUBBLE_WORKLOAD_DIR:-workloads}"
 RUBBLE_DIAG="${RUBBLE_DIAG:-0}"
 RUBBLE_STATUS_INTERVAL_MS="${RUBBLE_STATUS_INTERVAL_MS:-5000}"
 RUBBLE_SLOW_PUT_MS="${RUBBLE_SLOW_PUT_MS:-5000}"
@@ -44,6 +45,7 @@ RUBBLE_PRESERVE_AFTER_LOAD="${RUBBLE_PRESERVE_AFTER_LOAD:-0}"
 RUBBLE_PRESERVE_AFTER_RUN="${RUBBLE_PRESERVE_AFTER_RUN:-0}"
 RUBBLE_LATENCY_BREAKDOWN="${RUBBLE_LATENCY_BREAKDOWN:-0}"
 RUBBLE_CPU_ACCOUNTING="${RUBBLE_CPU_ACCOUNTING:-0}"
+RUBBLE_REPLICATOR_CPU_ACCOUNTING="${RUBBLE_REPLICATOR_CPU_ACCOUNTING:-${RUBBLE_CPU_ACCOUNTING}}"
 RUBBLE_BREAKDOWN_SAMPLE_START_OP="${RUBBLE_BREAKDOWN_SAMPLE_START_OP:-1}"
 RUBBLE_BREAKDOWN_SAMPLE_LIMIT="${RUBBLE_BREAKDOWN_SAMPLE_LIMIT:-0}"
 RUBBLE_TIME_SYNC_SAMPLES="${RUBBLE_TIME_SYNC_SAMPLES:-9}"
@@ -72,6 +74,7 @@ echo "[rubbledb-eval] recordcount=${RUBBLE_YCSB_RECORD_COUNT:-workload_default} 
 echo "[rubbledb-eval] recovery_enabled=${RUBBLE_RECOVERY_ENABLED:-false} client_ip=${RUBBLE_CLIENT_IP} node_ips=${RUBBLE_NODE_IPS}"
 echo "[rubbledb-eval] diag=${RUBBLE_DIAG} status_interval_ms=${RUBBLE_STATUS_INTERVAL_MS} slow_put_ms=${RUBBLE_SLOW_PUT_MS}"
 echo "[rubbledb-eval] wal_sync=${RUBBLE_WAL_SYNC} read_fill_cache=${RUBBLE_READ_FILL_CACHE} preserve_after_load=${RUBBLE_PRESERVE_AFTER_LOAD} preserve_after_run=${RUBBLE_PRESERVE_AFTER_RUN} latency_breakdown=${RUBBLE_LATENCY_BREAKDOWN} breakdown_sample_start_op=${RUBBLE_BREAKDOWN_SAMPLE_START_OP} breakdown_sample_limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} time_sync_samples=${RUBBLE_TIME_SYNC_SAMPLES}"
+echo "[rubbledb-eval] workload_dir=${RUBBLE_WORKLOAD_DIR}"
 
 replicator_port=50040
 shard_port=50050
@@ -85,6 +88,7 @@ output_dir="/users/${username}/outputs"
 RUBBLE_BREAKDOWN_DIR="${RUBBLE_BREAKDOWN_DIR:-${output_dir}/breakdown}"
 RUBBLE_CPU_ACCOUNTING_SCRIPT="${RUBBLE_CPU_ACCOUNTING_SCRIPT:-${rubble_dir}/process_cpu_accounting.sh}"
 RUBBLE_CPU_ACCOUNTING_DIR="${RUBBLE_CPU_ACCOUNTING_DIR:-${output_dir}/cpu_accounting-${suffix}}"
+RUBBLE_REPLICATOR_CPU_ACCOUNTING_SCRIPT="${RUBBLE_REPLICATOR_CPU_ACCOUNTING_SCRIPT:-$(pwd)/process_cpu_accounting.sh}"
 RUBBLE_NODE_CPU_ACCOUNTING="${RUBBLE_NODE_CPU_ACCOUNTING:-${RUBBLE_CPU_ACCOUNTING}}"
 RUBBLE_NODE_CPU_ACCOUNTING_SCRIPT="${RUBBLE_NODE_CPU_ACCOUNTING_SCRIPT:-${rubble_dir}/node_cpu_accounting.sh}"
 RUBBLE_NODE_CPU_ACCOUNTING_DIR="${RUBBLE_NODE_CPU_ACCOUNTING_DIR:-${output_dir}/node_cpu_accounting-${suffix}}"
@@ -101,6 +105,7 @@ case "${RUBBLE_NODE_CPU_ACCOUNTING}" in
         ;;
 esac
 echo "[rubbledb-eval] cpu_accounting=${RUBBLE_CPU_ACCOUNTING} cpu_accounting_dir=${RUBBLE_CPU_ACCOUNTING_DIR}"
+echo "[rubbledb-eval] replicator_cpu_accounting=${RUBBLE_REPLICATOR_CPU_ACCOUNTING} replicator_cpu_accounting_script=${RUBBLE_REPLICATOR_CPU_ACCOUNTING_SCRIPT}"
 echo "[rubbledb-eval] node_cpu_accounting=${RUBBLE_NODE_CPU_ACCOUNTING} node_cpu_accounting_dir=${RUBBLE_NODE_CPU_ACCOUNTING_DIR}"
 echo "[rubbledb-eval] legacy_cpu_monitor=${RUBBLE_LEGACY_CPU_MONITOR} legacy_server_stats=${RUBBLE_LEGACY_SERVER_STATS}"
 
@@ -198,6 +203,75 @@ rubble_cpu_accounting_enabled()
             return 1
             ;;
     esac
+}
+
+rubble_replicator_cpu_accounting_enabled()
+{
+    case "${RUBBLE_REPLICATOR_CPU_ACCOUNTING}" in
+        1|true|TRUE|True|yes|YES|Yes|on|ON|On)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+rubble_replicator_pid()
+{
+    local pid
+    pid="$(pgrep -f 'site[.]ycsb[.]db[.]rocksdb[.]Replicator' | head -n 1 || true)"
+    if [ -n "${pid}" ]; then
+        printf '%s\n' "${pid}"
+        return 0
+    fi
+
+    if [ -s replicator.pid ]; then
+        pid="$(cat replicator.pid 2>/dev/null || true)"
+        if [ -n "${pid}" ] && kill -0 "${pid}" >/dev/null 2>&1 &&
+            ps -p "${pid}" -o args= 2>/dev/null | grep -q 'site[.]ycsb[.]db[.]rocksdb[.]Replicator'; then
+            printf '%s\n' "${pid}"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+rubble_replicator_cpu_accounting_snapshot()
+{
+    local point=$1
+    rubble_replicator_cpu_accounting_enabled || return 0
+
+    local script=${RUBBLE_REPLICATOR_CPU_ACCOUNTING_SCRIPT}
+    local out_dir=${RUBBLE_CPU_ACCOUNTING_DIR}
+    local pid host
+    mkdir -p "${out_dir}"
+    [ -f "${script}" ] || { echo "missing RubbleDB replicator CPU accounting script: ${script}" >&2; return 78; }
+    pid="$(rubble_replicator_pid || true)"
+    [ -n "${pid}" ] || { echo "no RubbleDB Replicator PID found" >&2; return 79; }
+    host="$(hostname -f 2>/dev/null || hostname)"
+    bash "${script}" snapshot "${pid}" "${out_dir}/${phase}_replicator_pid_${pid}_cpu_${point}.tsv" \
+        "rubbledb" "rubbledb_baseline" "${suffix}" "${phase}" "${host}" "replicator" \
+        "rubbledb_replicator" "replication_runtime" "replicator"
+}
+
+rubble_replicator_cpu_accounting_diff()
+{
+    rubble_replicator_cpu_accounting_enabled || return 0
+
+    local script=${RUBBLE_REPLICATOR_CPU_ACCOUNTING_SCRIPT}
+    local out_dir=${RUBBLE_CPU_ACCOUNTING_DIR}
+    shopt -s nullglob
+    local starts=("${out_dir}/${phase}_replicator_pid_"*_cpu_start.tsv)
+    shopt -u nullglob
+    [ "${#starts[@]}" -gt 0 ] || { echo "missing RubbleDB Replicator CPU accounting start files in ${out_dir}" >&2; return 80; }
+    local start_file end_file out_file
+    for start_file in "${starts[@]}"; do
+        end_file="${start_file%_start.tsv}_end.tsv"
+        out_file="${start_file%_start.tsv}_accounting.tsv"
+        [ -s "${end_file}" ] || { echo "missing RubbleDB Replicator CPU accounting end file: ${end_file}" >&2; return 81; }
+        bash "${script}" diff "${start_file}" "${end_file}" "${out_file}"
+    done
 }
 
 rubble_legacy_cpu_monitor_enabled()
@@ -471,7 +545,7 @@ start_replicator()
     fi
 
     replicator_args=$(assemble_args)
-    nohup ./bin/ycsb.sh replicator rocksdb -s -P workloads/workload${workload} \
+    nohup ./bin/ycsb.sh replicator rocksdb -s -P "${RUBBLE_WORKLOAD_DIR}/workload${workload}" \
         -p port=$replicator_port $replicator_args -p replica=$rf \
         -p rubble.recovery.enabled=${RUBBLE_RECOVERY_ENABLED:-false} \
         -p rubble.latency.breakdown=${RUBBLE_LATENCY_BREAKDOWN} \
@@ -479,7 +553,18 @@ start_replicator()
         -p rubble.breakdown.sample.start.op=${RUBBLE_BREAKDOWN_SAMPLE_START_OP} \
         -p rubble.breakdown.sample.limit=${RUBBLE_BREAKDOWN_SAMPLE_LIMIT} \
         -p rubble.phase=${RUBBLE_PHASE} > replicator.out 2>&1 &
-    echo $! > replicator.pid
+    echo $! > replicator.wrapper.pid
+
+    local t replicator_pid
+    for (( t=0; t<100; t++ )); do
+        replicator_pid="$(rubble_replicator_pid || true)"
+        if [ -n "${replicator_pid}" ]; then
+            echo "${replicator_pid}" > replicator.pid
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "[rubbledb-eval] warning: Replicator Java PID not found after start" >&2
 }
 
 record_stats()
@@ -697,26 +782,37 @@ start_server_cpu_monitor
 
 # 5. run YCSB
 accounting_rc=0
+replicator_accounting_rc=0
 node_accounting_rc=0
 cpu_accounting_started=0
+replicator_cpu_accounting_started=0
 node_cpu_accounting_started=0
-if rubble_cpu_accounting_snapshot start; then
-    cpu_accounting_started=1
+if rubble_node_cpu_accounting_snapshot start; then
+    node_cpu_accounting_started=1
 else
-    accounting_rc=$?
+    node_accounting_rc=$?
 fi
-if [ "$accounting_rc" -eq 0 ]; then
-    if rubble_node_cpu_accounting_snapshot start; then
-        node_cpu_accounting_started=1
+if [ "$node_accounting_rc" -eq 0 ]; then
+    if rubble_cpu_accounting_snapshot start; then
+        cpu_accounting_started=1
     else
-        node_accounting_rc=$?
+        accounting_rc=$?
     fi
 fi
-if [ "$accounting_rc" -eq 0 ] && [ "$node_accounting_rc" -eq 0 ]; then
+if [ "$node_accounting_rc" -eq 0 ] && [ "$accounting_rc" -eq 0 ]; then
+    if rubble_replicator_cpu_accounting_snapshot start; then
+        replicator_cpu_accounting_started=1
+    else
+        replicator_accounting_rc=$?
+    fi
+fi
+if [ "$accounting_rc" -eq 0 ] && [ "$replicator_accounting_rc" -eq 0 ] && [ "$node_accounting_rc" -eq 0 ]; then
     bash $phase.sh $workload localhost:$replicator_port $shard_num $sleep_ms $rate $client_num >> ycsb.out 2>&1
     ycsb_rc=$?
 elif [ "$accounting_rc" -ne 0 ]; then
     ycsb_rc=$accounting_rc
+elif [ "$replicator_accounting_rc" -ne 0 ]; then
+    ycsb_rc=$replicator_accounting_rc
 else
     ycsb_rc=$node_accounting_rc
 fi
@@ -727,17 +823,23 @@ if [ "$phase" = load ] && [ "$ycsb_rc" -eq 0 ]; then
     pending_rc=$?
 fi
 
-if [ "$node_cpu_accounting_started" -eq 1 ] && [ "$node_accounting_rc" -eq 0 ]; then
-    rubble_node_cpu_accounting_snapshot end || node_accounting_rc=$?
+if [ "$replicator_cpu_accounting_started" -eq 1 ] && [ "$replicator_accounting_rc" -eq 0 ]; then
+    rubble_replicator_cpu_accounting_snapshot end || replicator_accounting_rc=$?
 fi
-if [ "$node_cpu_accounting_started" -eq 1 ] && [ "$node_accounting_rc" -eq 0 ]; then
-    rubble_node_cpu_accounting_diff || node_accounting_rc=$?
+if [ "$replicator_cpu_accounting_started" -eq 1 ] && [ "$replicator_accounting_rc" -eq 0 ]; then
+    rubble_replicator_cpu_accounting_diff || replicator_accounting_rc=$?
 fi
 if [ "$cpu_accounting_started" -eq 1 ]; then
     rubble_cpu_accounting_snapshot end || accounting_rc=$?
 fi
 if [ "$cpu_accounting_started" -eq 1 ] && [ "$accounting_rc" -eq 0 ]; then
     rubble_cpu_accounting_diff || accounting_rc=$?
+fi
+if [ "$node_cpu_accounting_started" -eq 1 ] && [ "$node_accounting_rc" -eq 0 ]; then
+    rubble_node_cpu_accounting_snapshot end || node_accounting_rc=$?
+fi
+if [ "$node_cpu_accounting_started" -eq 1 ] && [ "$node_accounting_rc" -eq 0 ]; then
+    rubble_node_cpu_accounting_diff || node_accounting_rc=$?
 fi
 
 # 6. Kill all processes, unless this successful load/run is explicitly paired
@@ -785,6 +887,9 @@ if [ "$pending_rc" -ne 0 ]; then
 fi
 if [ "$accounting_rc" -ne 0 ]; then
     exit "$accounting_rc"
+fi
+if [ "$replicator_accounting_rc" -ne 0 ]; then
+    exit "$replicator_accounting_rc"
 fi
 if [ "$node_accounting_rc" -ne 0 ]; then
     exit "$node_accounting_rc"

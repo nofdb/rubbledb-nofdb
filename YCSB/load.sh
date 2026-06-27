@@ -14,4 +14,5 @@ fi
 if [ -n "${RUBBLE_REPLY_TIMEOUT_MS:-}" ]; then
     extra_props+=("-p" "rubble.reply.timeout.ms=${RUBBLE_REPLY_TIMEOUT_MS}")
 fi
-./bin/ycsb.sh load rocksdb -s -P workloads/workload$1 -p rocksdb.dir=null -p replicator=$2 -p shard=$3 -p status.interval=$4 -p target=$5 "${extra_props[@]}" -threads $6
+RUBBLE_WORKLOAD_DIR="${RUBBLE_WORKLOAD_DIR:-workloads}"
+./bin/ycsb.sh load rocksdb -s -P "${RUBBLE_WORKLOAD_DIR}/workload$1" -p rocksdb.dir=null -p replicator=$2 -p shard=$3 -p status.interval=$4 -p target=$5 "${extra_props[@]}" -threads $6
