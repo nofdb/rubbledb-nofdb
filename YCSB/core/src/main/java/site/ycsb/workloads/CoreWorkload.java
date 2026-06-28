@@ -374,7 +374,7 @@ public class CoreWorkload extends Workload {
   protected String twitterTrace;
 
   public boolean isTwitterWorkload() {
-    return twitterTrace != TWITTER_TRACE_DEFAULT;
+    return twitterTrace != null && !TWITTER_TRACE_DEFAULT.equals(twitterTrace);
   }
 
   public String getTwitterTrace() {

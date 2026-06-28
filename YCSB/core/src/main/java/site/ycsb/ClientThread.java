@@ -20,6 +20,7 @@ package site.ycsb;
 import site.ycsb.measurements.Measurements;
 import site.ycsb.workloads.CoreWorkload;
 
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.locks.LockSupport;
@@ -48,6 +49,7 @@ public class ClientThread implements Runnable {
   private int threadcount;
   private Object workloadstate;
   private Properties props;
+  private int twitterFallbackValueBytes;
   private long targetOpsTickNs;
   private final Measurements measurements;
 
@@ -76,6 +78,11 @@ public class ClientThread implements Runnable {
     this.props = props;
     measurements = Measurements.getMeasurements();
     spinSleep = Boolean.valueOf(this.props.getProperty("spin.sleep", "false"));
+    twitterFallbackValueBytes = Integer.parseInt(
+        this.props.getProperty("fieldlength", "100"));
+    if (twitterFallbackValueBytes <= 0) {
+      twitterFallbackValueBytes = 1;
+    }
     this.completeLatch = completeLatch;
     // [Rubble]
     ((DBWrapper)db).setOpCount(opcount);
@@ -101,21 +108,40 @@ public class ClientThread implements Runnable {
   }
 
   // [Rubble]
+  private int twitterValueBytes(int traceValueBytes) {
+    return traceValueBytes > 0 ? traceValueBytes : twitterFallbackValueBytes;
+  }
+
+  private String twitterValueString(int traceValueBytes) {
+    byte[] bytes = new byte[twitterValueBytes(traceValueBytes)];
+    Arrays.fill(bytes, (byte) 'x');
+    return new String(bytes, StandardCharsets.UTF_8);
+  }
+
   public void replayTrace(String entry, Random rand) {
     String[] request   = entry.split(",");
     String   key       = request[1];
     int      valueByte = Integer.parseInt(request[3]);
     String   operation = request[5];
 
-    if (operation.equals("set") || !dotransactions) {
-      byte[] bytes = new byte[valueByte];
-      rand.nextBytes(bytes);
-      String val = new String(bytes);
+    if (!dotransactions) {
+      String val = twitterValueString(valueByte);
       ((DBWrapper)db).insert("usertable", key, null, 0, val);
-    } else if (operation.equals("get")) {
+    } else if (operation.equals("get") || operation.equals("gets")) {
       ((DBWrapper)db).read("usertable", key, null, null);
+    } else if (operation.equals("set") ||
+               operation.equals("add") ||
+               operation.equals("replace") ||
+               operation.equals("cas") ||
+               operation.equals("append") ||
+               operation.equals("prepend") ||
+               operation.equals("delete") ||
+               operation.equals("incr") ||
+               operation.equals("decr")) {
+      String val = twitterValueString(valueByte);
+      ((DBWrapper)db).insert("usertable", key, null, 0, val);
     } else {
-      System.out.println("Unsupported! " + operation);
+      throw new IllegalArgumentException("Unsupported Twitter trace operation: " + operation);
     }
   }
   // [Rubble]

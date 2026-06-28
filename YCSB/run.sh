@@ -11,6 +11,12 @@ fi
 if [ -n "${RUBBLE_YCSB_OPERATION_COUNT:-}" ]; then
     extra_props+=("-p" "operationcount=${RUBBLE_YCSB_OPERATION_COUNT}")
 fi
+if [ -n "${RUBBLE_YCSB_FIELD_COUNT:-}" ]; then
+    extra_props+=("-p" "fieldcount=${RUBBLE_YCSB_FIELD_COUNT}")
+fi
+if [ -n "${RUBBLE_YCSB_FIELD_LENGTH:-}" ]; then
+    extra_props+=("-p" "fieldlength=${RUBBLE_YCSB_FIELD_LENGTH}")
+fi
 if [ -n "${RUBBLE_REPLY_TIMEOUT_MS:-}" ]; then
     extra_props+=("-p" "rubble.reply.timeout.ms=${RUBBLE_REPLY_TIMEOUT_MS}")
 fi
