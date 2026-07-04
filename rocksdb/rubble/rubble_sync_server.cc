@@ -1253,8 +1253,11 @@ void RubbleKvServiceImpl::PostProcessing(SingleOp* singleOp, Forwarder* forwarde
   // }
 
   if (is_tail_) {
-    RubbleCopyTraceSpansToReply(request, reply);
     uint64_t reply_start_ns = RubbleNowNs();
+    RubbleAddTraceSpan(request, "db_node", RubbleNodeRole(is_head_, is_tail_),
+                       "server_tail_reply_marker", reply_start_ns,
+                       reply_start_ns);
+    RubbleCopyTraceSpansToReply(request, reply);
     reply_client->SendReply(*reply);
     uint64_t reply_end_ns = RubbleNowNs();
     RubbleBreakdownLog("db_node", RubbleNodeRole(is_head_, is_tail_),

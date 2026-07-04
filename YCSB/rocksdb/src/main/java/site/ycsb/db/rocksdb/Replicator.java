@@ -526,7 +526,9 @@ public class Replicator {
           }
           try {
             long forwardStartNs = System.nanoTime();
-            observer.onNext(reply);
+            OpReply tracedReply = addTraceSpan(reply, "replicator", "replicator",
+                "replicator_reply_to_client_marker", forwardStartNs, forwardStartNs);
+            observer.onNext(tracedReply);
             long forwardEndNs = System.nanoTime();
             logBreakdown("replicator_reply_to_client", reply, forwardStartNs, forwardEndNs);
           } catch (RuntimeException e) {
