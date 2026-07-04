@@ -1066,8 +1066,14 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
 
   switch (singleOp->type()) {
     case rubble::GET:
+    {
       assert(is_tail_);
+      uint64_t get_start_ns = RubbleNowNs();
       s = db_->Get(ro, singleOp->key(), &value);
+      uint64_t get_end_ns = RubbleNowNs();
+      RubbleBreakdownLog("db_node", RubbleNodeRole(is_head_, is_tail_),
+                         "server_get", (Op*)singleOp->op_ptr(), singleOp,
+                         get_start_ns, get_end_ns);
       // std::cout << "Get status: " << s.ToString() << " key: " << singleOp->key() << std::endl;
       r_op_counter_.fetch_add(1);
       if (!s.ok()){
@@ -1092,6 +1098,7 @@ void RubbleKvServiceImpl::HandleSingleOp(SingleOp* singleOp, Forwarder* forwarde
         singleOpReply->set_ok(false);
       }
       break;
+    }
 
     case rubble::SCAN:
       // assert(is_tail_);
