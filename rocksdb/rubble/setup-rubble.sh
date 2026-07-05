@@ -39,6 +39,15 @@ cleanup_stale_nvmeof_state() {
     cleanup_stale_nvmeof_targets
 }
 
+configure_build_tmpdir() {
+    local tmpdir="${RUBBLE_BUILD_TMPDIR:-${DATA_PATH}/tmp}"
+
+    mkdir -p "$tmpdir"
+    chmod 1777 "$tmpdir"
+    export TMPDIR="$tmpdir"
+    echo "Using RubbleDB build TMPDIR=${TMPDIR}"
+}
+
 unmount_mountpoint() {
     local mountpoint=$1
 
@@ -355,6 +364,7 @@ setup_rocksdb() {
 
 install_dependencies
 partition_disk $1 $2
+configure_build_tmpdir
 setup_grpc
 setup_rocksdb $1 $2
 
