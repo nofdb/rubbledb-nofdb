@@ -128,7 +128,7 @@ ensure_remote_unmounted() {
     local target=$1
 
     if findmnt -rn --mountpoint "$target" >/dev/null 2>&1; then
-        rubble_run_with_timeout 5 umount -l "$target" >/dev/null 2>&1 || true
+        rubble_lazy_umount_with_deadline 5 "$target"
     fi
 }
 

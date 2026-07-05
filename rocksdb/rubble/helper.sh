@@ -73,15 +73,42 @@ rubble_run_with_timeout() {
     fi
 }
 
+rubble_lazy_umount_with_deadline() {
+    local seconds=$1
+    local mountpoint=$2
+    local pid
+    local deadline
+
+    (
+        umount -l "$mountpoint" >/dev/null 2>&1
+    ) &
+    pid=$!
+    deadline=$(( SECONDS + seconds ))
+
+    while kill -0 "$pid" >/dev/null 2>&1; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            kill -KILL "$pid" >/dev/null 2>&1 || true
+            echo "Timed out detaching stale RubbleDB mount ${mountpoint}; reboot this node before retrying" >&2
+            return 124
+        fi
+        sleep 1
+    done
+
+    wait "$pid"
+}
+
 rubble_lazy_unmount_remote_sst_mounts() {
     local mountpoint
+    local failed=0
 
     for mountpoint in /mnt/remote-sst/node-*; do
         [ -e "$mountpoint" ] || continue
         if findmnt -rn --mountpoint "$mountpoint" >/dev/null 2>&1; then
-            rubble_run_with_timeout 5 umount -l "$mountpoint" >/dev/null 2>&1 || true
+            rubble_lazy_umount_with_deadline 5 "$mountpoint" || failed=1
         fi
     done
+
+    [ "$failed" -eq 0 ]
 }
 
 rubble_list_stale_nvmeof_subsystems() {
