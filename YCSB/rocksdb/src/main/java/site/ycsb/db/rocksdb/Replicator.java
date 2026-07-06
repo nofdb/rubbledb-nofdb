@@ -281,6 +281,9 @@ public class Replicator {
       return;
     }
     int opId = reply.getId() == 0 ? -1 : reply.getId();
+    if (!shouldLogBreakdown(opId)) {
+      return;
+    }
     SingleOpReply op = reply.getReplies(0);
     boolean isWrite = op.getType() != OpType.GET && op.getType() != OpType.SCAN;
     writeBreakdownLine("replicator\treplicator\t" + event + "\t" + breakdownPhase

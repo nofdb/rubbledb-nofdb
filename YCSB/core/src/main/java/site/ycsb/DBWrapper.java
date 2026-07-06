@@ -463,6 +463,9 @@ public class DBWrapper extends DB {
     SingleOpReply firstReply = reply.getReplies(0);
     boolean isWrite = firstReply.getType() != OpType.GET && firstReply.getType() != OpType.SCAN;
     int opId = reply.getId() == 0 ? -1 : reply.getId();
+    if (!shouldLogBreakdown(opId)) {
+      return;
+    }
     writeBreakdownLine("ycsb_client\tclient\t" + event + "\t" + breakdownPhase
         + "\t" + opId
         + "\t" + reply.getTime()
