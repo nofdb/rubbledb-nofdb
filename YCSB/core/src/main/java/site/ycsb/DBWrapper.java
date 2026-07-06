@@ -69,6 +69,7 @@ public class DBWrapper extends DB {
   private static final long DEFAULT_RUBBLE_CHANNEL_SHUTDOWN_TIMEOUT_MS = 200L;
   private static final long DEFAULT_RUBBLE_CHANNEL_SHUTDOWN_NOW_TIMEOUT_MS = 1000L;
   private static final AtomicBoolean LOG_RUBBLE_BREAKDOWN_CONFIG = new AtomicBoolean(false);
+  private static final boolean RUBBLE_CLOCK_NATIVE_LOADED = loadRubbleClockNative();
 
   private final String scopeStringCleanup;
   private final String scopeStringDelete;
@@ -317,6 +318,41 @@ public class DBWrapper extends DB {
     return sanitizeFilePart(ManagementFactory.getRuntimeMXBean().getName());
   }
 
+  private static native long nofdbClockRealtimeNs();
+
+  private static boolean loadRubbleClockNative() {
+    String explicitLib = System.getenv("NOFDB_EVAL_SYNC_CLOCK_LIB");
+    if (explicitLib != null && !explicitLib.trim().isEmpty()) {
+      try {
+        System.load(explicitLib.trim());
+        return true;
+      } catch (Throwable t) {
+        return false;
+      }
+    }
+    try {
+      System.loadLibrary("nofdb_eval_sync_clock");
+      return true;
+    } catch (Throwable t) {
+      return false;
+    }
+  }
+
+  private static long rubbleNowNs() {
+    if (RUBBLE_CLOCK_NATIVE_LOADED) {
+      long value = nofdbClockRealtimeNs();
+      if (value > 0L) {
+        return value;
+      }
+    }
+    return System.currentTimeMillis() * 1000000L;
+  }
+
+  private static String rubbleClockDomainPrefix(String component) {
+    return (RUBBLE_CLOCK_NATIVE_LOADED ? "ptp_realtime:" : "fallback_realtime_ms:")
+        + component + ":";
+  }
+
   private void initBreakdownLogger() {
     breakdownEnabled = rubbleBoolProperty(getProperties(), "rubble.latency.breakdown",
         "RUBBLE_LATENCY_BREAKDOWN", false);
@@ -333,7 +369,7 @@ public class DBWrapper extends DB {
     breakdownProcessId = processNamePart();
     breakdownNodeId = rubbleStringProperty(getProperties(), "rubble.node.id",
         "RUBBLE_LOCAL_NODE_ID", "client");
-    breakdownClockDomain = "ycsb_client:" + breakdownNodeId + ":client-" + clientIdx
+    breakdownClockDomain = rubbleClockDomainPrefix("ycsb_client") + breakdownNodeId + ":client-" + clientIdx
         + ":" + breakdownProcessId;
 
     if (!breakdownEnabled) {
@@ -481,10 +517,8 @@ public class DBWrapper extends DB {
     }
     long remoteReceiveNs = reply.getRemoteReceiveNs();
     long remoteSendNs = reply.getRemoteSendNs();
-    long remoteMinusClientNs =
-        ((remoteReceiveNs - refStartNs) + (remoteSendNs - refEndNs)) / 2L;
-    long errorBoundNs = Math.max(0L,
-        ((refEndNs - refStartNs) - (remoteSendNs - remoteReceiveNs)) / 2L);
+    long remoteMinusClientNs = 0L;
+    long errorBoundNs = 0L;
     writeBreakdownLine("time_sync\t" + targetRole
         + "\ttime_sync\t" + breakdownPhase
         + "\t" + reply.getSequence()
@@ -509,7 +543,7 @@ public class DBWrapper extends DB {
       return;
     }
     for (int i = 0; i < breakdownTimeSyncSamples; i++) {
-      long refStartNs = System.nanoTime();
+      long refStartNs = rubbleNowNs();
       TimeSyncRequest request = TimeSyncRequest.newBuilder()
           .setRequester(breakdownClockDomain)
           .setRequesterSendNs(refStartNs)
@@ -517,7 +551,7 @@ public class DBWrapper extends DB {
           .build();
       try {
         TimeSyncReply reply = stub.withDeadlineAfter(2, TimeUnit.SECONDS).timeSync(request);
-        long refEndNs = System.nanoTime();
+        long refEndNs = rubbleNowNs();
         logTimeSyncSample(targetRole, targetAddr, reply, refStartNs, refEndNs);
       } catch (RuntimeException e) {
         LOGGER.warn("RubbleDB TimeSync failed targetRole={} targetAddr={}",
@@ -626,9 +660,9 @@ public class DBWrapper extends DB {
       @Override
       public void onNext(OpReply reply) {
         //LOGGER.info("receive reply from replicator");
-        long replyNs = System.nanoTime();
+        long replyNs = rubbleNowNs();
         int batchSize = reply.getRepliesCount();
-        long latency = (System.nanoTime() - reply.getTime()) / 1000;
+        long latency = (rubbleNowNs() - reply.getTime()) / 1000;
         logCarriedTraceSpans(reply);
         logReplyBreakdown("client_reply", reply, replyNs, replyNs);
         for (int i = 0; i < batchSize; i++) {
@@ -838,7 +872,7 @@ public class DBWrapper extends DB {
       builder.addOps(opBuilder.build());
     }
 
-    long clientSendNs = System.nanoTime();
+    long clientSendNs = rubbleNowNs();
     builder.setTime(clientSendNs);
     BATCH_ID.accumulate(1);
     builder.setId(BATCH_ID.intValue());
@@ -852,9 +886,9 @@ public class DBWrapper extends DB {
     }
     try {
       Op request = builder.build();
-      long sendStartNs = System.nanoTime();
+      long sendStartNs = rubbleNowNs();
       requestObserver[shardIdx][isWriteInt].onNext(request);
-      long sendEndNs = System.nanoTime();
+      long sendEndNs = rubbleNowNs();
       logBreakdown("client_send", trace, shardIdx, isWrite, sendStartNs, sendEndNs);
     } catch (RuntimeException e) {
       recordAsyncFailure("requestObserver.onNext shard=" + shardIdx + " write=" + isWrite, e);
@@ -874,9 +908,9 @@ public class DBWrapper extends DB {
   }
 
   private void waitForOperationReply(int expectedOpsDone, BatchTrace trace, int shardIdx, boolean isWrite) {
-    long waitStartNs = System.nanoTime();
+    long waitStartNs = rubbleNowNs();
     awaitOpsDone(expectedOpsDone);
-    long waitEndNs = System.nanoTime();
+    long waitEndNs = rubbleNowNs();
     logBreakdown("client_wait_reply", trace, shardIdx, isWrite, waitStartNs, waitEndNs);
   }
 
@@ -901,7 +935,7 @@ public class DBWrapper extends DB {
           builder.setHasEdits(false);
           builder.setShardIdx(i);
           builder.setClientIdx(clientIdx);
-          builder.setTime(System.nanoTime());
+          builder.setTime(rubbleNowNs());
           builder.setId(-1);
           builder.addOps(opBuilder.build());
           requestObserver[i][j].onNext(builder.build());
@@ -951,7 +985,7 @@ public class DBWrapper extends DB {
                      Map<String, ByteIterator> result) {
     try (final TraceScope span = tracer.newScope(scopeStringRead)) {
       long ist = measurements.getIntendedStartTimeNs();
-      long st = System.nanoTime();
+      long st = rubbleNowNs();
       int expectedOpsDone = getOpsDone() + 1;
       Status res = Status.OK;
       BatchTrace trace = null;
@@ -968,7 +1002,7 @@ public class DBWrapper extends DB {
         e.printStackTrace();
         res = Status.ERROR;
       }
-      long en = System.nanoTime();
+      long en = rubbleNowNs();
       logBreakdown("client_operation", trace, Math.abs(key.hashCode()) % shardNum, false, st, en);
       // measure("READ", res, ist, st, en);
       measurements.reportStatus("READ", res);
@@ -992,7 +1026,7 @@ public class DBWrapper extends DB {
                      Set<String> fields, Vector<HashMap<String, ByteIterator>> result) {
     try (final TraceScope span = tracer.newScope(scopeStringScan)) {
       long ist = measurements.getIntendedStartTimeNs();
-      long st = System.nanoTime();
+      long st = rubbleNowNs();
       int expectedOpsDone = getOpsDone() + 1;
       Status res = Status.OK;
       BatchTrace trace = null;
@@ -1012,7 +1046,7 @@ public class DBWrapper extends DB {
         e.printStackTrace();
         res = Status.ERROR;
       }
-      long en = System.nanoTime();
+      long en = rubbleNowNs();
       logBreakdown("client_operation", trace, Math.abs(startkey.hashCode()) % shardNum, false, st, en);
     //   measure("SCAN", res, ist, st, en);
       measurements.reportStatus("SCAN", res);
@@ -1051,7 +1085,7 @@ public class DBWrapper extends DB {
                        Map<String, ByteIterator> values) {
     try (final TraceScope span = tracer.newScope(scopeStringUpdate)) {
       long ist = measurements.getIntendedStartTimeNs();
-      long st = System.nanoTime();
+      long st = rubbleNowNs();
       int expectedOpsDone = getOpsDone() + 1;
       Status res = Status.OK;
       BatchTrace trace = null;
@@ -1069,7 +1103,7 @@ public class DBWrapper extends DB {
         e.printStackTrace();
         res = Status.ERROR;
       }
-      long en = System.nanoTime();
+      long en = rubbleNowNs();
       logBreakdown("client_operation", trace, Math.abs(key.hashCode()) % shardNum, true, st, en);
       // measure("UPDATE", res, ist, st, en);
       measurements.reportStatus("UPDATE", res);
@@ -1101,7 +1135,7 @@ public class DBWrapper extends DB {
                        Map<String, ByteIterator> values, long keynum, String valueStr) {
     try (final TraceScope span = tracer.newScope(scopeStringInsert)) {
       long ist = measurements.getIntendedStartTimeNs();
-      long st = System.nanoTime();
+      long st = rubbleNowNs();
       int expectedOpsDone = getOpsDone() + 1;
       Status res = Status.OK;
       BatchTrace trace = null;
@@ -1125,7 +1159,7 @@ public class DBWrapper extends DB {
         e.printStackTrace();
         res = Status.ERROR;
       }
-      long en = System.nanoTime();
+      long en = rubbleNowNs();
       logBreakdown("client_operation", trace, Math.abs(key.hashCode()) % shardNum, true, st, en);
       // measure("INSERT", res, ist, st, en);
       measurements.reportStatus("INSERT", res);

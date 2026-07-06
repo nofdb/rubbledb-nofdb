@@ -7,6 +7,7 @@
 #include "db/memtable.h"
 #include "db/ship_job.h"
 #include <ctime>
+#include <time.h>
 #include <cstdlib>
 #include <cctype>
 #include <unistd.h>
@@ -61,9 +62,12 @@ uint64_t RubbleNowMs() {
 }
 
 uint64_t RubbleNowNs() {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
+  struct timespec ts;
+  if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+           static_cast<uint64_t>(ts.tv_nsec);
+  }
+  return 0;
 }
 
 bool RubbleEnvEnabled(const char* name) {
@@ -119,7 +123,7 @@ std::string RubbleProcessId() {
 }
 
 std::string RubbleClockDomain() {
-  return "db_node:" + RubbleLocalNodeId() + ":" + RubbleProcessId();
+  return "ptp_realtime:db_node:" + RubbleLocalNodeId() + ":" + RubbleProcessId();
 }
 
 bool RubbleBreakdownShouldLog(int64_t op_id) {

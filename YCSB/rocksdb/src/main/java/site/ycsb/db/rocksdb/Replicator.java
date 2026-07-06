@@ -79,6 +79,7 @@ public class Replicator {
   private static String breakdownNodeId = "unknown";
   private static String breakdownProcessId = "unknown";
   private static BufferedWriter breakdownWriter = null;
+  private static final boolean RUBBLE_CLOCK_NATIVE_LOADED = loadRubbleClockNative();
 
   private static String propertyOrEnv(String property, String env, String fallback) {
     String value = props == null ? null : props.getProperty(property);
@@ -116,6 +117,41 @@ public class Replicator {
     return sanitizeFilePart(ManagementFactory.getRuntimeMXBean().getName());
   }
 
+  private static native long nofdbClockRealtimeNs();
+
+  private static boolean loadRubbleClockNative() {
+    String explicitLib = System.getenv("NOFDB_EVAL_SYNC_CLOCK_LIB");
+    if (explicitLib != null && !explicitLib.trim().isEmpty()) {
+      try {
+        System.load(explicitLib.trim());
+        return true;
+      } catch (Throwable t) {
+        return false;
+      }
+    }
+    try {
+      System.loadLibrary("nofdb_eval_sync_clock");
+      return true;
+    } catch (Throwable t) {
+      return false;
+    }
+  }
+
+  private static long rubbleNowNs() {
+    if (RUBBLE_CLOCK_NATIVE_LOADED) {
+      long value = nofdbClockRealtimeNs();
+      if (value > 0L) {
+        return value;
+      }
+    }
+    return System.currentTimeMillis() * 1000000L;
+  }
+
+  private static String rubbleClockDomainPrefix(String component) {
+    return (RUBBLE_CLOCK_NATIVE_LOADED ? "ptp_realtime:" : "fallback_realtime_ms:")
+        + component + ":";
+  }
+
   private static void configureBreakdownLogger() {
     synchronized (BREAKDOWN_LOCK) {
       if (breakdownConfigured) {
@@ -134,7 +170,7 @@ public class Replicator {
       breakdownPhase = propertyOrEnv("rubble.phase", "RUBBLE_PHASE", "unknown");
       breakdownProcessId = processNamePart();
       breakdownNodeId = propertyOrEnv("rubble.node.id", "RUBBLE_LOCAL_NODE_ID", "replicator");
-      breakdownClockDomain = "replicator:" + breakdownNodeId + ":" + breakdownProcessId;
+      breakdownClockDomain = rubbleClockDomainPrefix("replicator") + breakdownNodeId + ":" + breakdownProcessId;
       if (!breakdownEnabled) {
         return;
       }
@@ -466,13 +502,13 @@ public class Replicator {
 
     @Override
     public void timeSync(TimeSyncRequest request, StreamObserver<TimeSyncReply> responseObserver) {
-      long receiveNs = System.nanoTime();
+      long receiveNs = rubbleNowNs();
       TimeSyncReply reply = TimeSyncReply.newBuilder()
           .setClockDomain(breakdownClockDomain)
           .setNodeId(breakdownNodeId)
           .setProcessId(breakdownProcessId)
           .setRemoteReceiveNs(receiveNs)
-          .setRemoteSendNs(System.nanoTime())
+          .setRemoteSendNs(rubbleNowNs())
           .setRequesterSendNs(request.getRequesterSendNs())
           .setSequence(request.getSequence())
           .build();
@@ -495,7 +531,7 @@ public class Replicator {
 
         @Override
         public void onNext(OpReply reply) {
-          long receiveNs = System.nanoTime();
+          long receiveNs = rubbleNowNs();
           reply = addTraceSpan(reply, "replicator", "replicator",
               "replicator_tail_reply_receive", receiveNs, receiveNs);
           logBreakdown("replicator_tail_reply_receive", reply, receiveNs, receiveNs);
@@ -525,11 +561,11 @@ public class Replicator {
             return;
           }
           try {
-            long forwardStartNs = System.nanoTime();
+            long forwardStartNs = rubbleNowNs();
             OpReply tracedReply = addTraceSpan(reply, "replicator", "replicator",
                 "replicator_reply_to_client_marker", forwardStartNs, forwardStartNs);
             observer.onNext(tracedReply);
-            long forwardEndNs = System.nanoTime();
+            long forwardEndNs = rubbleNowNs();
             logBreakdown("replicator_reply_to_client", reply, forwardStartNs, forwardEndNs);
           } catch (RuntimeException e) {
             LOGGER.error("Failed to forward RubbleDB reply: shard={} client={} write={} replies={}",
@@ -636,7 +672,7 @@ public class Replicator {
 
         @Override
         public void onNext(Op request) {
-          long receiveNs = System.nanoTime();
+          long receiveNs = rubbleNowNs();
           request = addTraceSpan(request, "replicator", "replicator",
               "replicator_receive", receiveNs, receiveNs);
           logBreakdown("replicator_receive", request, receiveNs, receiveNs);
@@ -678,9 +714,9 @@ public class Replicator {
                 e.printStackTrace();
               }
             }
-            long forwardStartNs = System.nanoTime();
+            long forwardStartNs = rubbleNowNs();
             tailObserver.onNext(request);
-            long forwardEndNs = System.nanoTime();
+            long forwardEndNs = rubbleNowNs();
             logBreakdown("replicator_forward_tail", request, forwardStartNs, forwardEndNs);
           } else {
             if (headObserver == null) {
@@ -708,9 +744,9 @@ public class Replicator {
                 e.printStackTrace();
               }
             }
-            long forwardStartNs = System.nanoTime();
+            long forwardStartNs = rubbleNowNs();
             headObserver.onNext(request);
-            long forwardEndNs = System.nanoTime();
+            long forwardEndNs = rubbleNowNs();
             logBreakdown("replicator_forward_head", request, forwardStartNs, forwardEndNs);
             opssent.accumulate(request.getOpsCount());
           }
